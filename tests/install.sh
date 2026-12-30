@@ -10,7 +10,9 @@ bash "${REPO_ROOT}/install.sh" \
   --source "${REPO_ROOT}" \
   --prefix "${WORKDIR}/source-prefix"
 test -x "${WORKDIR}/source-prefix/bin/hap-sign"
-"${WORKDIR}/source-prefix/bin/hap-sign" --version | grep -q '^hap-sign '
+version="$("${WORKDIR}/source-prefix/bin/hap-sign" --version)"
+[[ "${version}" == "hap-sign "* ]]
+tag="v${version#hap-sign }"
 
 asset_root="${WORKDIR}/assets"
 stage="${WORKDIR}/stage"
@@ -29,6 +31,17 @@ bash "${REPO_ROOT}/install.sh" \
   --target x86_64-unknown-linux-gnu \
   --download-base-url "file://${asset_root}"
 test -x "${WORKDIR}/release-prefix/bin/hap-sign"
-"${WORKDIR}/release-prefix/bin/hap-sign" --version | grep -q '^hap-sign '
+test "$("${WORKDIR}/release-prefix/bin/hap-sign" --version)" = "${version}"
+
+# Check that the installer's default tag follows the version built from Cargo.toml.
+mkdir -p "${WORKDIR}/releases/download"
+mv "${asset_root}" "${WORKDIR}/releases/download/${tag}"
+unset HAPSIGNER_VERSION HAPSIGNER_DOWNLOAD_BASE_URL
+bash "${REPO_ROOT}/install.sh" --help | grep -Fq "Default: ${tag}"
+bash "${REPO_ROOT}/install.sh" \
+  --prefix "${WORKDIR}/default-prefix" \
+  --target x86_64-unknown-linux-gnu \
+  --repo "file://${WORKDIR}"
+test "$("${WORKDIR}/default-prefix/bin/hap-sign" --version)" = "${version}"
 
 echo "installer tests passed"

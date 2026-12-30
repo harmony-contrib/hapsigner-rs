@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_URL="${HAPSIGNER_REPO_URL:-https://github.com/harmony-contrib/hapsigner-rs}"
-VERSION="${HAPSIGNER_VERSION:-v0.1.0}"
+VERSION="${HAPSIGNER_VERSION:-v0.3.0}"
 PREFIX="${HAPSIGNER_PREFIX:-${HOME}/.local}"
 DOWNLOAD_BASE_URL="${HAPSIGNER_DOWNLOAD_BASE_URL:-}"
 GITHUB_TOKEN="${HAPSIGNER_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
@@ -18,7 +18,7 @@ Install the Java-free OpenHarmony HAP signer.
 
 Options:
   --prefix DIR       Install prefix. Default: $HOME/.local
-  --version TAG      Release tag. Default: v0.1.0
+  --version TAG      Release tag. Default: v0.3.0
   --repo URL         Release repository. Default: https://github.com/harmony-contrib/hapsigner-rs
   --target TARGET    Rust host target, or auto
   --download-base-url URL
