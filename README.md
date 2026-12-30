@@ -60,7 +60,7 @@ Library-only consumers can disable the CLI and compile the embedded development
 identity out of their artifact:
 
 ```toml
-hapsigner = { version = "0.2", default-features = false }
+hapsigner = { version = "0.3", default-features = false }
 ```
 
 `compatible_version < 8` emits the V2 signing block; version 8 or newer emits
