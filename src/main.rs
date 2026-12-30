@@ -172,6 +172,8 @@ enum Command {
     /// Create a key pair inside a JKS or PKCS#12 keystore.
     #[command(name = "generate-keypair")]
     GenerateKeyPair(KeyPairArgs),
+    /// Add a PKCS#8 private key and its certificate chain to a keystore.
+    Import(cli_pki::ImportArgs),
     /// Emit a PKCS#10 certification request for an existing key.
     #[command(name = "generate-csr")]
     GenerateCsr(CsrArgs),
@@ -611,6 +613,7 @@ fn main() -> Result<()> {
             println!("verify signature success");
         }
         Command::GenerateKeyPair(args) => cli_pki::run_generate_keypair(&args)?,
+        Command::Import(args) => cli_pki::run_import(&args)?,
         Command::GenerateCsr(args) => cli_pki::run_generate_csr(&args)?,
         Command::GenerateCert(args) => cli_pki::run_generate_cert(&args)?,
         Command::GenerateCa(args) => cli_pki::run_generate_ca(&args)?,

@@ -265,7 +265,27 @@ separate `--issuer-keystore`. When the issuer keystore is the caller's own, both
 fall back to the primary passwords, so a shared password is supplied once. An
 absent key password means an empty one, matching the official tool.
 
-The same capability is available as a library. `generate_key_pair`,
+### Multiple aliases in one keystore
+
+`generate-keypair` and `import` append entries to an existing `.p12`, `.pfx` or
+`.jks` file. Keep the store password the same. Each alias can have its own key
+password. The following commands use the password variables set above.
+
+```bash
+hap-sign generate-keypair --keystore identities.p12 \
+  --key-alias debugKey --key-alg ECC --key-size NIST-P-256
+hap-sign import --keystore identities.p12 --key-alias releaseKey \
+  --private-key release.pk8 --cert-chain release-chain.pem
+```
+
+`import` takes an unencrypted PKCS#8 private key and its matching X.509 chain.
+Both files can use PEM or DER. An existing private-key alias requires
+`--force`, which replaces only that alias. `generate-ca` reuses the subject key
+or adds it if missing. A wrong store password or failed integrity check leaves
+the original file untouched.
+
+Library callers can use `merge_keystore(path, store_password, &entry, force)`
+to update a file atomically. For in-memory generation, `generate_key_pair`,
 `parse_distinguished_name`, `build_certificate`, `write_keystore`, and the
 `cert_tools` functions accept caller-resolved inputs and return bytes, with no
 filesystem or environment access.
@@ -303,11 +323,8 @@ compatible with `install.sh`.
 - `verify-app` deliberately reports a typed unsupported result for BIN because
   official 6.1.1.280 routes BIN verification through `VerifyElf` and rejects
   its own `hw signed app` header.
-- `generate-*` never rewrites a populated keystore. The official tool merges a
-  new entry into an existing file; this tool refuses to replace one without
-  `--force`, because it does not merge entries. Run `generate-keypair` per
-  alias instead. The same applies to `generate-ca`, which only creates a
-  keystore when none exists yet.
+- Updating PKCS#12 files requires a supported integrity MAC and a store
+  without nested SafeContents bags.
 - Passwords never have to appear in the process arguments; the official
   `-keystorePwd`/`-keyPwd` flags are accepted alongside `HAPSIGNER_*`.
 - `generate-ca` rejects `--issuer` without `--issuer-key-alias`, and

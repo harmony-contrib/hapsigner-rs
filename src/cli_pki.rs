@@ -16,13 +16,13 @@ use der::pem::LineEnding;
 use der::{Decode, EncodePem};
 use hapsigner::cert_tools::{
     extended_key_usage_names, generate_certificate, generate_csr, generate_end_certificate,
-    generate_key_pair_entry, generate_root_ca, generate_sub_ca, key_usage_names,
-    public_key_from_der, CertificateOptions, CsrParameters, IssuanceParameters, KeyPairParameters,
+    generate_root_ca, generate_sub_ca, key_usage_names, public_key_from_der, CertificateOptions,
+    CsrParameters, IssuanceParameters,
 };
 use hapsigner::{
-    parse_distinguished_name, parse_extended_key_usage_checked, parse_key_usage_checked,
-    CertificateSignatureAlgorithm, IssuingKey, KeyAlgorithm, KeySize, KeystoreFormat, SignError,
-    SigningCapability, SigningKey,
+    generate_key_pair, merge_keystore, parse_distinguished_name, parse_extended_key_usage_checked,
+    parse_key_usage_checked, placeholder_certificate, CertificateSignatureAlgorithm, IssuingKey,
+    KeyAlgorithm, KeySize, KeystoreEntry, KeystoreFormat, SignError, SigningCapability, SigningKey,
 };
 use spki::SubjectPublicKeyInfoOwned;
 use x509_cert::Certificate;
@@ -36,12 +36,33 @@ const ISSUER_KEY_PASSWORD_ENV: &str = "HAPSIGNER_ISSUER_KEY_PASSWORD";
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct KeyPairArgs {
-    #[arg(long = "key-alias", visible_alias = "keyAlias")]
-    pub(crate) key_alias: String,
+    #[command(flatten)]
+    target: EntryArgs,
     #[arg(long = "key-alg", visible_alias = "keyAlg")]
     pub(crate) key_alg: String,
     #[arg(long = "key-size", visible_alias = "keySize")]
     pub(crate) key_size: String,
+    /// Accepted for official compatibility; the upstream tool never reads it.
+    #[arg(long = "ext-cfg-file", visible_alias = "extCfgFile")]
+    pub(crate) _ext_cfg_file: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct ImportArgs {
+    #[command(flatten)]
+    target: EntryArgs,
+    /// Unencrypted PKCS#8 private key (DER or PEM).
+    #[arg(long)]
+    private_key: PathBuf,
+    /// X.509 certificate chain (concatenated DER or PEM).
+    #[arg(long)]
+    cert_chain: PathBuf,
+}
+
+#[derive(clap::Args, Debug)]
+struct EntryArgs {
+    #[arg(long = "key-alias", visible_alias = "keyAlias")]
+    key_alias: String,
     #[arg(
         long = "keystore",
         alias = "keystore-file",
@@ -52,10 +73,7 @@ pub(crate) struct KeyPairArgs {
     pub(crate) key_password: Option<String>,
     #[arg(long = "keystore-pwd", visible_alias = "keystorePwd")]
     pub(crate) store_password: Option<String>,
-    /// Accepted for official compatibility; the upstream tool never reads it.
-    #[arg(long = "ext-cfg-file", visible_alias = "extCfgFile")]
-    pub(crate) _ext_cfg_file: Option<PathBuf>,
-    /// Replace an existing keystore file instead of refusing to overwrite it.
+    /// Replace only the specified private-key alias if it already exists.
     #[arg(long)]
     pub(crate) force: bool,
 }
@@ -230,19 +248,44 @@ pub(crate) enum OutForm {
 pub(crate) fn run_generate_keypair(args: &KeyPairArgs) -> Result<()> {
     let algorithm = KeyAlgorithm::from_str(&args.key_alg)?;
     let size = KeySize::parse(&args.key_size, algorithm)?;
-    let format = KeystoreFormat::from_path(&args.keystore)?;
-    OutputPolicy::new(args.force).validate_new(&args.keystore)?;
+    KeystoreFormat::from_path(&args.target.keystore)?;
+    let pair = generate_key_pair(size)?;
+    let placeholder = placeholder_certificate(&pair, &args.target.key_alias)?;
+    args.target.write(pair.private_key_der(), &[placeholder])
+}
 
-    let store = generate_key_pair_entry(&KeyPairParameters {
-        alias: &args.key_alias,
-        size,
-        key_password: &key_password(args.key_password.as_deref(), KEY_PASSWORD_ENV),
-        store_password: &store_password(args.store_password.as_deref(), STORE_PASSWORD_ENV)?,
-        format,
-    })?;
-    AtomicOutput::write(&args.keystore, &store)?;
-    println!("{}", args.keystore.display());
-    Ok(())
+pub(crate) fn run_import(args: &ImportArgs) -> Result<()> {
+    let bytes = zeroize::Zeroizing::new(fs::read(&args.private_key)?);
+    let key = if bytes.starts_with(b"-----BEGIN ") {
+        let (label, der) = pem_rfc7468::decode_vec(&bytes)
+            .map_err(|err| anyhow::anyhow!("invalid private key PEM: {err}"))?;
+        if label != "PRIVATE KEY" {
+            bail!("expected a PKCS#8 PRIVATE KEY");
+        }
+        zeroize::Zeroizing::new(der)
+    } else {
+        bytes
+    };
+    let chain = SigningKey::cert_chain_from_file(&args.cert_chain)?;
+    args.target.write(&key, &chain)
+}
+
+impl EntryArgs {
+    fn write(&self, private_key_der: &[u8], certificate_chain: &[Vec<u8>]) -> Result<()> {
+        merge_keystore(
+            &self.keystore,
+            &store_password(self.store_password.as_deref(), STORE_PASSWORD_ENV)?,
+            &KeystoreEntry {
+                alias: &self.key_alias,
+                key_password: &key_password(self.key_password.as_deref(), KEY_PASSWORD_ENV),
+                private_key_der,
+                certificate_chain,
+            },
+            self.force,
+        )?;
+        println!("{}", self.keystore.display());
+        Ok(())
+    }
 }
 
 pub(crate) fn run_generate_csr(args: &CsrArgs) -> Result<()> {
@@ -511,52 +554,34 @@ fn load_subject_key(args: &IssuanceArgs) -> Result<IssuingKey> {
     .with_context(|| format!("failed to load key '{}'", args.key_alias))
 }
 
-/// Load the subject key, creating it and the keystore when neither exists.
-///
-/// `LocalizationAdapter.getAliasKey(true)` does the same. It cannot add an
-/// entry to a keystore that already holds other entries, because this tool does
-/// not merge keystores; that case is reported with a pointer to
-/// `generate-keypair`.
+/// As in `LocalizationAdapter.getAliasKey(true)`, only create a missing alias.
+/// An incorrect key password must never trigger regeneration.
 fn create_or_load_subject_key(args: &IssuanceArgs, size: KeySize) -> Result<IssuingKey> {
-    let format = KeystoreFormat::from_path(&args.keystore)?;
+    KeystoreFormat::from_path(&args.keystore)?;
     let store_password = store_password(args.store_password.as_deref(), STORE_PASSWORD_ENV)?;
     let key_password = key_password(args.key_password.as_deref(), KEY_PASSWORD_ENV);
-
-    if args.keystore.exists() {
-        return load_issuing_key(
-            &args.keystore,
-            Some(&store_password),
-            STORE_PASSWORD_ENV,
-            &args.key_alias,
-            Some(&key_password),
-            KEY_PASSWORD_ENV,
-        )
-        .with_context(|| {
-            format!(
-                "keystore {} does not contain a usable key for '{}'; run generate-keypair first",
-                args.keystore.display(),
-                args.key_alias
-            )
-        });
+    if args.keystore.try_exists()? {
+        let bytes = fs::read(&args.keystore)?;
+        match SigningKey::from_keystore(&bytes, &store_password, &args.key_alias, &key_password) {
+            Ok(key) => return Ok(IssuingKey::from_pkcs8_der(&key.private_key_der)?),
+            Err(SignError::KeyAliasNotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-
-    OutputPolicy::new(args.force).validate_new(&args.keystore)?;
-    let store = generate_key_pair_entry(&KeyPairParameters {
-        alias: &args.key_alias,
-        size,
-        key_password: &key_password,
-        store_password: &store_password,
-        format,
-    })?;
-    AtomicOutput::write(&args.keystore, &store)?;
-    load_issuing_key(
+    let pair = generate_key_pair(size)?;
+    let placeholder = placeholder_certificate(&pair, &args.key_alias)?;
+    merge_keystore(
         &args.keystore,
-        Some(&store_password),
-        STORE_PASSWORD_ENV,
-        &args.key_alias,
-        Some(&key_password),
-        KEY_PASSWORD_ENV,
-    )
+        &store_password,
+        &KeystoreEntry {
+            alias: &args.key_alias,
+            key_password: &key_password,
+            private_key_der: pair.private_key_der(),
+            certificate_chain: &[placeholder],
+        },
+        false,
+    )?;
+    Ok(IssuingKey::from_pkcs8_der(pair.private_key_der())?)
 }
 
 fn load_issuing_key(

@@ -264,8 +264,8 @@ platform CSPRNG; the Rust `jks` dependency's `rand` feature is required for
 this and is why it is enabled. Java's six-character minimum applies to the
 store password only, so a short or empty key password is allowed.
 
-PKCS#12 output is a PFX with a single unencrypted `AuthenticatedSafe` holding a
-shrouded key bag and one certificate bag per chain entry. Each bag carries
+Each new PKCS#12 entry adds a data safe to the PFX `AuthenticatedSafe`, with
+a shrouded key bag and one certificate bag per chain entry. Each bag carries
 `friendlyName` and `localKeyId` attributes so Java tooling can associate the
 key with its chain. The key is protected with PBES2 using PBKDF2-HMAC-SHA256
 and AES-256-CBC, and the archive integrity check is an HMAC-SHA256 `MacData`
@@ -280,16 +280,27 @@ Both formats and the generated certificates are verified against JDK 17: the
 official `hap-sign-tool.jar` reads the Rust keystores, issues certificates
 using them, and verifies a HAP signed with a certificate chain produced here.
 
+### Updating existing stores
+
+`merge_keystore` checks the JKS digest or PKCS#12 MAC with the store password
+before updating a file. PKCS#12 MACs using SHA-1, SHA-256, SHA-384 and SHA-512
+are supported. Updates reject unauthenticated PFX files and nested safe bags.
+The writer preserves unrelated encrypted private keys without requesting
+their passwords. Unchanged PKCS#12 safes are copied, and encrypted safes
+affected by replacement are protected again with fresh PBES2 parameters.
+
+Alias lookup is case-insensitive. Only the selected key is decrypted.
+PKCS#12 certificate selection matches the public key and uses `localKeyId`
+and `friendlyName` to distinguish certificates. Issuer names and certificate
+signatures link the leaf to its own chain, including shared CA certificates.
+
+`generate-keypair` and `import` require `--force` to replace an existing
+private-key entry. `generate-ca` reuses an existing key or appends a missing
+subject key. The CLI writes a temporary file in the destination directory,
+syncs it, and atomically installs the completed store.
+
 ## Generation divergences
 
-Three behaviours differ from the official tool deliberately:
-
-- **A keystore file is never merged.** The official `KeyStoreHelper.store`
-  opens an existing keystore, adds the entry, and writes it back without a
-  temporary file. This crate refuses to replace an existing keystore without
-  `--force`, because merging into a populated PKCS#12 archive is not
-  implemented. `generate-ca`, which auto-creates its key, therefore only
-  creates a keystore when the file does not exist yet.
 - **`generate-ca` rejects `--issuer` without `--issuer-key-alias`.** Upstream
   takes the root-CA path in that case and signs a certificate whose issuer name
   differs from its own subject with the same key, producing an identity that

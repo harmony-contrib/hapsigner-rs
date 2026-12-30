@@ -788,3 +788,83 @@ fn distinguished_name_parsing_matches_the_official_grammar() {
     // `der` re-exports `Encode`; assert the parsed name actually encodes.
     assert!(subject().to_der().expect("encode subject").len() > 2);
 }
+
+#[test]
+fn merge_legacy_pkcs12_preserves_the_unnamed_key_and_checks_the_mac() {
+    use hapsigner::merge_keystore;
+    let fixture = include_bytes!("fixtures/test.p12");
+    let old = SigningKey::from_pkcs12(fixture, "test123", "1", "test123").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy.p12");
+    fs::write(&path, fixture).unwrap();
+    let pair = generate_key_pair(KeySize::EccP256).unwrap();
+    let entry = KeystoreEntry {
+        alias: ALIAS,
+        key_password: KEY_PASSWORD,
+        private_key_der: pair.private_key_der(),
+        certificate_chain: &[placeholder(&pair)],
+    };
+    merge_keystore(&path, "test123", &entry, false).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let preserved = SigningKey::from_pkcs12(&bytes, "test123", "1", "test123").unwrap();
+    assert_eq!(preserved.private_key_der, old.private_key_der);
+    assert_eq!(preserved.cert_chain, old.cert_chain);
+    let new = SigningKey::from_pkcs12(&bytes, "test123", ALIAS, KEY_PASSWORD).unwrap();
+    assert_eq!(new.private_key_der, entry.private_key_der);
+    assert_eq!(new.cert_chain, entry.certificate_chain);
+    assert!(SigningKey::from_pkcs12(&bytes, "wrong", ALIAS, KEY_PASSWORD).is_err());
+    assert!(merge_keystore(&path, "wrong", &entry, true).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn replacing_a_ca_key_keeps_its_certificate_in_other_pkcs12_chains() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ca.p12");
+    let root = generate_key_pair(KeySize::EccP256).unwrap();
+    let sub = generate_key_pair(KeySize::EccP256).unwrap();
+    let root_spki = public_key_from_der(root.public_key_der()).unwrap();
+    let parameters = IssuanceParameters {
+        subject: ca_subject(),
+        issuer: ca_subject(),
+        subject_public_key: root_spki.clone(),
+        issuer_key: &issuing_key(&root),
+        issuer_public_key: None,
+        signature_algorithm: CertificateSignatureAlgorithm::EcdsaSha256,
+        validity_days: CA_VALIDITY_DAYS,
+    };
+    let root_cert = generate_root_ca(&parameters, Some(1)).unwrap();
+    let sub_cert = generate_sub_ca(
+        &IssuanceParameters {
+            subject: subject(),
+            subject_public_key: public_key_from_der(sub.public_key_der()).unwrap(),
+            issuer_public_key: Some(root_spki),
+            ..parameters
+        },
+        Some(0),
+    )
+    .unwrap();
+
+    let add = |alias, pair: &GeneratedKeyPair, cert: &[Vec<u8>], force| {
+        hapsigner::merge_keystore(
+            &path,
+            STORE_PASSWORD,
+            &KeystoreEntry {
+                alias,
+                private_key_der: pair.private_key_der(),
+                key_password: KEY_PASSWORD,
+                certificate_chain: cert,
+            },
+            force,
+        )
+        .unwrap();
+    };
+    add("root", &root, std::slice::from_ref(&root_cert), false);
+    add("sub", &sub, std::slice::from_ref(&sub_cert), false);
+    let replacement = generate_key_pair(KeySize::EccP256).unwrap();
+    add("root", &replacement, &[placeholder(&replacement)], true);
+    let bytes = fs::read(&path).unwrap();
+    let loaded = SigningKey::from_pkcs12(&bytes, STORE_PASSWORD, "sub", KEY_PASSWORD).unwrap();
+    assert_eq!(loaded.cert_chain, [sub_cert, root_cert]);
+    assert_eq!(loaded.private_key_der, sub.private_key_der());
+}
