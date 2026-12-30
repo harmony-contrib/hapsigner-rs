@@ -22,7 +22,8 @@ Hvigor passes to `hap-sign-tool.jar`:
 ```rust,no_run
 use std::{fs, path::Path};
 use hapsigner::{
-    HapSigner, Pkcs12Material, SignOptions, SigningAlgorithm, SigningMaterial,
+    ApplicationVerifier, HapSigner, InputFormat, Pkcs12Material, SignOptions,
+    SigningAlgorithm, SigningMaterial,
 };
 
 fn sign() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,6 +44,7 @@ fn sign() -> Result<(), Box<dyn std::error::Error>> {
         Path::new("entry-default-unsigned.hap"),
         Path::new("entry-default-signed.hap"),
     )?;
+    ApplicationVerifier::verify_file(Path::new("entry-default-signed.hap"), InputFormat::Zip)?;
     Ok(())
 }
 ```
@@ -265,7 +267,27 @@ separate `--issuer-keystore`. When the issuer keystore is the caller's own, both
 fall back to the primary passwords, so a shared password is supplied once. An
 absent key password means an empty one, matching the official tool.
 
-The same capability is available as a library. `generate_key_pair`,
+### Multiple aliases in one keystore
+
+`generate-keypair` and `import` append entries to an existing `.p12`, `.pfx` or
+`.jks` file. Keep the store password the same. Each alias can have its own key
+password. The following commands use the password variables set above.
+
+```bash
+hap-sign generate-keypair --keystore identities.p12 \
+  --key-alias debugKey --key-alg ECC --key-size NIST-P-256
+hap-sign import --keystore identities.p12 --key-alias releaseKey \
+  --private-key release.pk8 --cert-chain release-chain.pem
+```
+
+`import` takes an unencrypted PKCS#8 private key and its matching X.509 chain.
+Both files can use PEM or DER. An existing private-key alias requires
+`--force`, which replaces only that alias. `generate-ca` reuses the subject key
+or adds it if missing. A wrong store password or failed integrity check leaves
+the original file untouched.
+
+Library callers can use `merge_keystore(path, store_password, &entry, force)`
+to update a file atomically. For in-memory generation, `generate_key_pair`,
 `parse_distinguished_name`, `build_certificate`, `write_keystore`, and the
 `cert_tools` functions accept caller-resolved inputs and return bytes, with no
 filesystem or environment access.
@@ -292,8 +314,14 @@ compatible with `install.sh`.
 
 ## Compatibility boundary
 
-- ZIP application input uses ZIP32; ZIP64 is rejected. Standalone ELF and BIN
-  input use their official binary signing layouts.
+- ZIP application input supports single-disk ZIP32 and ZIP64. Use a 64-bit
+  build for files over 4 GiB. `sign-app`, `verify-app` and `inspect` stream or
+  seek through files. Signing retains metadata for sorting and any embedded
+  code-sign tree. Nested HNP archives use temporary disk space.
+- **ZIP64 device compatibility is limited.** The [reference device verifier](docs/openharmony-format.md#zip64)
+  reads ZIP32 offsets only. A successful local ZIP64 verification does not
+  establish that the target device will install it.
+- Standalone ELF and BIN input use their official binary signing layouts.
 - Existing HAP signing blocks are replaced.
 - ELF segment discovery decodes one native library at a time; it never retains
   the complete archive, while ABC/page-info and fs-verity hashing are streamed.
@@ -303,11 +331,8 @@ compatible with `install.sh`.
 - `verify-app` deliberately reports a typed unsupported result for BIN because
   official 6.1.1.280 routes BIN verification through `VerifyElf` and rejects
   its own `hw signed app` header.
-- `generate-*` never rewrites a populated keystore. The official tool merges a
-  new entry into an existing file; this tool refuses to replace one without
-  `--force`, because it does not merge entries. Run `generate-keypair` per
-  alias instead. The same applies to `generate-ca`, which only creates a
-  keystore when none exists yet.
+- Updating PKCS#12 files requires a supported integrity MAC and a store
+  without nested SafeContents bags.
 - Passwords never have to appear in the process arguments; the official
   `-keystorePwd`/`-keyPwd` flags are accepted alongside `HAPSIGNER_*`.
 - `generate-ca` rejects `--issuer` without `--issuer-key-alias`, and

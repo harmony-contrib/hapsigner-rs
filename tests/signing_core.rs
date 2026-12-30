@@ -792,9 +792,7 @@ fn native_code_sign_layout_matches_sequential_fixture_with_one_and_four_workers(
                 signer.sign_file(&input, &output).unwrap();
                 std::fs::read(&output).unwrap()
             });
-            ApplicationVerifier::new(&signed)
-                .verify(InputFormat::Zip)
-                .unwrap();
+            ApplicationVerifier::verify_file(&output, InputFormat::Zip).unwrap();
             let normalized = normalized_code_sign_property(&signed);
             if let Some(reference) = &reference {
                 assert_eq!(&normalized, reference);
@@ -911,4 +909,145 @@ fn normalize_code_sign_cms(bytes: &mut [u8], sign_info: usize) {
 
 fn read_fixture_u32(bytes: &[u8], offset: usize) -> usize {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+}
+
+/// Give a normal fixture an independent single-disk ZIP64 trailer. A comment
+/// containing EOCD magic must not hide the real end record.
+fn zip64_fixture(mut zip: Vec<u8>, count: u64, comment: &[u8]) -> Vec<u8> {
+    let mut eocd = zip.split_off(zip.len() - 22);
+    let size = u32::from_le_bytes(eocd[12..16].try_into().unwrap()) as u64;
+    let offset = u32::from_le_bytes(eocd[16..20].try_into().unwrap()) as u64;
+    let record = zip.len() as u64;
+    zip.extend_from_slice(b"PK\x06\x06");
+    zip.extend_from_slice(&44u64.to_le_bytes());
+    zip.extend_from_slice(&45u16.to_le_bytes());
+    zip.extend_from_slice(&45u16.to_le_bytes());
+    for field in [0, count, count, size, offset] {
+        zip.extend_from_slice(&field.to_le_bytes());
+    }
+    zip.extend_from_slice(b"PK\x06\x07");
+    zip.extend_from_slice(&0u32.to_le_bytes());
+    zip.extend_from_slice(&record.to_le_bytes());
+    zip.extend_from_slice(&1u32.to_le_bytes());
+    eocd[8..20].fill(0xff);
+    eocd[20..22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&eocd);
+    zip.extend_from_slice(comment);
+    zip
+}
+
+#[test]
+fn zip64_sign_file_verify_inspect_and_resign() {
+    let workspace = tempfile::tempdir().unwrap();
+    let input = workspace.path().join("input.hsp");
+    let output = workspace.path().join("signed.hsp");
+    let mut comment = vec![0x41; u16::MAX as usize];
+    comment[100..104].copy_from_slice(b"PK\x05\x06");
+    let elf = elf64_with_executable_segment(0x62);
+    let payload = vec![0x5b; 1024 * 1024 + 7];
+    let zip = zip64_fixture(
+        stored_zip(&[
+            ("rawfile/model.bin", &payload),
+            ("libs/arm64-v8a/libtest.so", &elf),
+            ("module.json", b"{}"),
+        ]),
+        3,
+        &comment,
+    );
+    let signer = DevelopmentSigner::new(
+        development_profile("com.example.zip64"),
+        SignOptions::default(),
+    )
+    .unwrap();
+    std::fs::write(&input, zip).unwrap();
+    signer.sign_file(&input, &output).unwrap();
+    let info = SigningBlockInspector::inspect_file(&output).unwrap();
+    let signed = std::fs::read(&output).unwrap();
+    let end = signed.len() - comment.len() - 98;
+    let field = |pos| u64::from_le_bytes(signed[pos..pos + 8].try_into().unwrap()) as usize;
+    assert_eq!(field(end + 48), info.start + info.size);
+    assert_eq!(field(end + 48) + field(end + 40), end);
+    assert_eq!(field(end + 64), end);
+    assert!(signed.ends_with(&comment));
+    assert_eq!(
+        SigningBlockInspector::embedded_profile_file(&output).unwrap()["bundle-info"]
+            ["bundle-name"],
+        "com.example.zip64"
+    );
+    let verified = ApplicationVerifier::verify_file(&output, InputFormat::Zip).unwrap();
+    assert_eq!(
+        verified,
+        ApplicationVerifier::new(&signed)
+            .verify(InputFormat::Zip)
+            .unwrap()
+    );
+    let resigned = signer.sign_owned(signed.clone()).unwrap();
+    ApplicationVerifier::new(&resigned)
+        .verify(InputFormat::Zip)
+        .unwrap();
+    assert_eq!(
+        SigningBlockInspector::new(&resigned)
+            .inspect()
+            .unwrap()
+            .start,
+        info.start
+    );
+
+    for index in [
+        0,
+        info.start + info.size + 4,
+        end + 12,
+        end + 64,
+        signed.len() - 1,
+    ] {
+        let mut bad = signed.clone();
+        bad[index] ^= 1;
+        std::fs::write(&output, bad).unwrap();
+        assert!(ApplicationVerifier::verify_file(&output, InputFormat::Zip).is_err());
+    }
+}
+
+#[test]
+fn zip64_rejects_inconsistent_records_before_signing() {
+    let signer = DevelopmentSigner::new(
+        development_profile("com.example.badzip64"),
+        SignOptions::default(),
+    )
+    .unwrap();
+    let zip = zip64_fixture(tiny_zip(), 1, &[]);
+    for field in [0, 4, 16, 24, 32, 40, 48, 56, 60, 64, 72] {
+        let mut bad = zip.clone();
+        let index = bad.len() - 98 + field;
+        bad[index] ^= 1;
+        assert!(matches!(signer.sign(&bad), Err(SignError::InvalidZip(_))));
+    }
+}
+
+#[test]
+fn zip64_preserves_more_than_65535_entries() {
+    let names = (0..=u16::MAX)
+        .map(|i| format!("asset/{i:05}"))
+        .collect::<Vec<_>>();
+    let entries = names
+        .iter()
+        .map(|name| (name.as_str(), b"".as_slice()))
+        .collect::<Vec<_>>();
+    let zip = zip64_fixture(stored_zip(&entries), entries.len() as u64, &[]);
+    let signer = DevelopmentSigner::new(
+        development_profile("com.example.many"),
+        SignOptions {
+            code_signing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let signed = signer.sign_owned(zip).unwrap();
+    let end = signed.len() - 98;
+    assert_eq!(
+        u64::from_le_bytes(signed[end + 32..end + 40].try_into().unwrap()),
+        65536
+    );
+    ApplicationVerifier::new(&signed)
+        .verify(InputFormat::Zip)
+        .unwrap();
 }

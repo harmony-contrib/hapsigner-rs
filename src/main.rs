@@ -172,6 +172,8 @@ enum Command {
     /// Create a key pair inside a JKS or PKCS#12 keystore.
     #[command(name = "generate-keypair")]
     GenerateKeyPair(KeyPairArgs),
+    /// Add a PKCS#8 private key and its certificate chain to a keystore.
+    Import(cli_pki::ImportArgs),
     /// Emit a PKCS#10 certification request for an existing key.
     #[command(name = "generate-csr")]
     GenerateCsr(CsrArgs),
@@ -538,9 +540,7 @@ fn main() -> Result<()> {
             out_proof,
             in_form,
         } => {
-            let bytes =
-                fs::read(&input).with_context(|| format!("failed to read {}", input.display()))?;
-            let verified = ApplicationVerifier::new(&bytes).verify(in_form.into())?;
+            let verified = ApplicationVerifier::verify_file(&input, in_form.into())?;
             VerificationOutput::certificate_chain(&out_cert_chain, &verified.certificates)?;
             if let Some(profile) = verified.profile {
                 AtomicOutput::write(&out_profile, &profile)?;
@@ -611,6 +611,7 @@ fn main() -> Result<()> {
             println!("verify signature success");
         }
         Command::GenerateKeyPair(args) => cli_pki::run_generate_keypair(&args)?,
+        Command::Import(args) => cli_pki::run_import(&args)?,
         Command::GenerateCsr(args) => cli_pki::run_generate_csr(&args)?,
         Command::GenerateCert(args) => cli_pki::run_generate_cert(&args)?,
         Command::GenerateCa(args) => cli_pki::run_generate_ca(&args)?,
@@ -621,10 +622,7 @@ fn main() -> Result<()> {
             cli_pki::run_generate_end_cert(&args, SigningCapability::Profile)?
         }
         Command::Inspect { input } => {
-            let data =
-                fs::read(&input).with_context(|| format!("failed to read {}", input.display()))?;
-            let inspector = SigningBlockInspector::new(&data);
-            let info = inspector.inspect()?;
+            let info = SigningBlockInspector::inspect_file(&input)?;
             println!(
                 "signing-block: version={}, size={}, sub-blocks={}",
                 info.version,
@@ -639,7 +637,9 @@ fn main() -> Result<()> {
             }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&inspector.embedded_profile()?)?
+                serde_json::to_string_pretty(&SigningBlockInspector::embedded_profile_file(
+                    &input
+                )?)?
             );
         }
     }

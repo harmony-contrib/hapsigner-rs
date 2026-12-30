@@ -70,7 +70,13 @@ impl HapSigner {
         }
     }
 
-    fn sign_zip(&self, mut hap_zip: HapZip) -> Result<Vec<u8>, SignError> {
+    fn sign_zip(&self, hap_zip: HapZip) -> Result<Vec<u8>, SignError> {
+        let mut output = Vec::new();
+        self.sign_zip_to(hap_zip, &mut output)?;
+        Ok(output)
+    }
+
+    fn sign_zip_to(&self, mut hap_zip: HapZip, writer: &mut impl Write) -> Result<(), SignError> {
         self.material.validate_profile_for_application_signing()?;
         hap_zip.prepare_for_signing()?;
         let blocks = self.optional_blocks_for_zip(&hap_zip)?;
@@ -78,45 +84,32 @@ impl HapSigner {
             .iter()
             .map(|(_, value)| value.as_slice())
             .collect::<Vec<_>>();
-        let content_digest = hap_zip.content_digest_for_signing_with_algorithm(
+        let sections = hap_zip.write_entries_and_content_digest_with_algorithm(
+            writer,
             &optional_values,
             self.material.algorithm.content_digest(),
         )?;
-        let signing_block = self.signing_block_from_digest(blocks, &content_digest)?;
-        hap_zip.with_signing_block(&signing_block)
+        let signing_block = self.signing_block_from_digest(blocks, &sections.content_digest)?;
+        hap_zip.write_signing_block_and_directory(writer, &signing_block, sections)
     }
 
     /// Sign a file with bounded archive memory and atomically persist the
     /// completed output in its destination directory.
     pub fn sign_file(&self, input: &Path, output: &Path) -> Result<(), SignError> {
-        self.material.validate_profile_for_application_signing()?;
         let parent = output.parent().unwrap_or_else(|| Path::new("."));
         fs_err::create_dir_all(parent).map_err(|source| SignError::IoPath {
             path: parent.to_path_buf(),
             source,
         })?;
 
-        let mut hap_zip = HapZip::parse_file(input)?;
-        hap_zip.prepare_for_signing()?;
-        let blocks = self.optional_blocks_for_zip(&hap_zip)?;
-        let optional_values = blocks
-            .iter()
-            .map(|(_, value)| value.as_slice())
-            .collect::<Vec<_>>();
-
+        let hap_zip = HapZip::parse_file(input)?;
         let mut temporary = NamedTempFile::new_in(parent).map_err(|source| SignError::IoPath {
             path: parent.to_path_buf(),
             source,
         })?;
         {
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, temporary.as_file_mut());
-            let sections = hap_zip.write_entries_and_content_digest_with_algorithm(
-                &mut writer,
-                &optional_values,
-                self.material.algorithm.content_digest(),
-            )?;
-            let signing_block = self.signing_block_from_digest(blocks, &sections.content_digest)?;
-            hap_zip.write_signing_block_and_directory(&mut writer, &signing_block, sections)?;
+            self.sign_zip_to(hap_zip, &mut writer)?;
             writer.flush()?;
         }
         temporary.as_file().sync_all()?;
@@ -177,7 +170,7 @@ impl HapSigner {
             blocks.push((signing_block::BLOCK_ID_PROOF_OF_ROTATION, proof.clone()));
         }
         if self.options.code_signing {
-            let code_sign_offset = self.code_sign_offset(hap_zip.entries_len(), blocks.len())?;
+            let code_sign_offset = self.code_sign_offset(hap_zip.entries_len()?, blocks.len())?;
             let property = CodeSignPropertyBuilder::new(
                 &self.material.signing_identity,
                 self.material.algorithm.id(),
@@ -199,11 +192,6 @@ impl HapSigner {
             .checked_add(12 * (optional_block_count_before_code_sign + 2))
             .and_then(|offset| offset.checked_add(12))
             .ok_or_else(|| SignError::SigningFailed("code-sign offset overflow".to_owned()))?;
-        if offset > u32::MAX as usize {
-            return Err(SignError::SigningFailed(
-                "code-sign offset exceeds the OpenHarmony u32 field".to_owned(),
-            ));
-        }
         Ok(offset)
     }
 

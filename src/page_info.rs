@@ -9,7 +9,7 @@ use object::{Object, ObjectSegment, SegmentFlags};
 
 use crate::{
     error::SignError,
-    zip::{HapZip, ALIGNMENT_RUNNABLE},
+    zip::{HapZip, ZipEntryData, ALIGNMENT_RUNNABLE},
 };
 
 const BITS_PER_PAGE: usize = 4;
@@ -41,6 +41,7 @@ impl PageInfoGenerator {
             segments: Vec::new(),
         };
 
+        let source = hap_zip.open_source()?.map(object::read::ReadCache::new);
         for (entry_index, entry) in hap_zip.entries.iter().enumerate() {
             let data_offset = hap_zip.entry_data_offset(entry_index)?;
             if data_offset % ALIGNMENT_RUNNABLE != 0 {
@@ -61,8 +62,25 @@ impl PageInfoGenerator {
                     entry.uncompressed_size()?,
                 )?;
             } else {
-                let data = hap_zip.read_uncompressed_entry(&entry.name)?;
-                generator.collect_elf_segments(&entry.name, data_offset, &data)?;
+                let size = entry.compressed_size()?;
+                if size != entry.uncompressed_size()? {
+                    return Err(SignError::InvalidZip("stored ZIP entry size mismatch"));
+                }
+                match &entry.data {
+                    ZipEntryData::Memory(bytes) => {
+                        generator.collect_elf_segments(&entry.name, data_offset, &bytes[..size])?;
+                    }
+                    ZipEntryData::FileRange { offset, .. } => {
+                        let file = source
+                            .as_ref()
+                            .ok_or(SignError::InvalidZip("missing ZIP source file"))?;
+                        generator.collect_elf_segments(
+                            &entry.name,
+                            data_offset,
+                            file.range(*offset, size as u64),
+                        )?;
+                    }
+                }
             }
         }
 
@@ -129,13 +147,13 @@ impl PageInfoGenerator {
         Ok(bitmap)
     }
 
-    fn collect_elf_segments(
+    fn collect_elf_segments<'data>(
         &mut self,
         entry_name: &str,
         data_offset: usize,
-        data: &[u8],
+        data: impl object::ReadRef<'data>,
     ) -> Result<(), SignError> {
-        if !data.starts_with(b"\x7fELF") {
+        if data.read_bytes_at(0, 4) != Ok(b"\x7fELF") {
             return Ok(());
         }
         let file = object::File::parse(data).map_err(|error| {

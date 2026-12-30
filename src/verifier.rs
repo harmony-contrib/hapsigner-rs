@@ -1,10 +1,12 @@
 use crate::digest::HapDigestComputer;
 use crate::profile_content::ProfileContent;
+use crate::zip::{feed_range, HapZip};
 use crate::{
     signing_block, InputFormat, ProfileVerifier, SignError, SigningAlgorithm, SigningBlockInspector,
 };
+use std::io::{Cursor, Read, Seek};
+use std::path::Path;
 
-const EOCD_MAGIC: &[u8; 4] = b"PK\x05\x06";
 const ELF_SIGN_MAGIC: &[u8; 16] = b"elf sign block  ";
 const SIGN_VERSION: &[u8; 4] = b"1000";
 const SIGN_HEAD_SIZE: usize = 32;
@@ -33,7 +35,7 @@ impl<'a> ApplicationVerifier<'a> {
 
     pub fn verify(&self, format: InputFormat) -> Result<ApplicationVerification, SignError> {
         match format {
-            InputFormat::Zip => self.verify_zip(),
+            InputFormat::Zip => Self::verify_zip(&mut Cursor::new(self.input), || HapZip::parse(self.input)),
             InputFormat::Elf => self.verify_elf(),
             InputFormat::Bin => Err(SignError::UnsupportedOperation(
                 "official verify-app routes BIN to VerifyElf and rejects its 'hw signed app' header"
@@ -42,8 +44,23 @@ impl<'a> ApplicationVerifier<'a> {
         }
     }
 
-    fn verify_zip(&self) -> Result<ApplicationVerification, SignError> {
-        let info = SigningBlockInspector::new(self.input).inspect()?;
+    /// Verify a file. ZIP payloads and the central directory are hashed in
+    /// bounded chunks. Only returned metadata and signing blocks are retained.
+    pub fn verify_file(
+        path: &Path,
+        format: InputFormat,
+    ) -> Result<ApplicationVerification, SignError> {
+        if format == InputFormat::Zip {
+            return Self::verify_zip(&mut fs_err::File::open(path)?, || HapZip::parse_file(path));
+        }
+        ApplicationVerifier::new(&fs_err::read(path)?).verify(format)
+    }
+
+    fn verify_zip(
+        input: &mut (impl Read + Seek),
+        parse_zip: impl Fn() -> Result<HapZip, SignError>,
+    ) -> Result<ApplicationVerification, SignError> {
+        let (info, end) = SigningBlockInspector::inspect_reader(input)?;
         let signature_blocks = info
             .blocks
             .iter()
@@ -62,8 +79,8 @@ impl<'a> ApplicationVerifier<'a> {
                 ));
             }
         };
-        let signature_bytes = self.block_value(signature.offset, signature.length)?;
-        let verified_cms = crate::pkcs7::verify_cms_signed_data(signature_bytes)?;
+        let signature_bytes = signature.read(input)?;
+        let verified_cms = crate::pkcs7::verify_cms_signed_data(&signature_bytes)?;
         let signed_digest = HapDigestPair::parse(&verified_cms.content)?;
         if signed_digest.algorithm != verified_cms.algorithm {
             return Err(SignError::VerificationFailed(
@@ -75,9 +92,18 @@ impl<'a> ApplicationVerifier<'a> {
         let mut profile_content = None;
         let mut proof_of_rotation = None;
         let mut properties = Vec::new();
-        let mut optional_values = Vec::new();
+        let trailer = end.for_digest(info.start);
+        let mut digest = HapDigestComputer::with_algorithm(
+            &[info.start, end.cd_size, trailer.len()],
+            verified_cms.algorithm.content_digest(),
+        )?;
+        digest
+            .try_update_section_pieces(info.start, |push| feed_range(input, 0, info.start, push))?;
+        digest.try_update_section_pieces(end.cd_size, |push| {
+            feed_range(input, end.cd_offset, end.cd_size, push)
+        })?;
+        digest.update_section(&trailer);
         for block in &info.blocks {
-            let bytes = self.block_value(block.offset, block.length)?;
             match block.block_type {
                 signing_block::BLOCK_ID_PROFILE => {
                     if profile.is_some() {
@@ -85,9 +111,10 @@ impl<'a> ApplicationVerifier<'a> {
                             "HAP signing block has multiple profile blocks".to_owned(),
                         ));
                     }
-                    profile_content = Some(Self::verify_profile_or_json(bytes)?);
-                    profile = Some(bytes.to_vec());
-                    optional_values.push(bytes);
+                    let bytes = block.read(input)?;
+                    profile_content = Some(Self::verify_profile_or_json(&bytes)?);
+                    digest.update_optional_block(&bytes);
+                    profile = Some(bytes);
                 }
                 signing_block::BLOCK_ID_PROOF_OF_ROTATION => {
                     if proof_of_rotation.is_some() {
@@ -95,26 +122,30 @@ impl<'a> ApplicationVerifier<'a> {
                             "HAP signing block has multiple proof-of-rotation blocks".to_owned(),
                         ));
                     }
-                    proof_of_rotation = Some(bytes.to_vec());
-                    optional_values.push(bytes);
+                    let bytes = block.read(input)?;
+                    digest.update_optional_block(&bytes);
+                    proof_of_rotation = Some(bytes);
                 }
                 signing_block::BLOCK_ID_PROPERTY => {
-                    properties.push(bytes.to_vec());
-                    optional_values.push(bytes);
+                    let bytes = block.read(input)?;
+                    digest.update_optional_block(&bytes);
+                    properties.push(bytes);
                 }
                 signing_block::BLOCK_ID_SIGNATURE_V1 => {}
                 _ => {}
             }
         }
-        let computed_digest =
-            self.compute_zip_digest(&info, &optional_values, verified_cms.algorithm)?;
-        if computed_digest != signed_digest.digest {
+        if digest.finalize() != signed_digest.digest {
             return Err(SignError::VerificationFailed(
                 "HAP content digest does not match the signed digest".to_owned(),
             ));
         }
-        crate::code_sign::CodeSignVerifier::new(self.input, profile_content.as_ref())
-            .verify_hap_properties(&info)?;
+        crate::code_sign::CodeSignVerifier::new(profile_content.as_ref()).verify_hap_properties(
+            input,
+            &info,
+            &properties,
+            parse_zip,
+        )?;
 
         Ok(ApplicationVerification {
             format: InputFormat::Zip,
@@ -196,8 +227,11 @@ impl<'a> ApplicationVerifier<'a> {
             }
         }
         if let Some((bytes, start)) = code_sign_block {
-            crate::code_sign::CodeSignVerifier::new(self.input, profile_content.as_ref())
-                .verify_elf_block(&self.input[..area_start], bytes, start)?;
+            crate::code_sign::CodeSignVerifier::new(profile_content.as_ref()).verify_elf_block(
+                &self.input[..area_start],
+                bytes,
+                start,
+            )?;
         }
         Ok(ApplicationVerification {
             format: InputFormat::Elf,
@@ -210,60 +244,11 @@ impl<'a> ApplicationVerifier<'a> {
         })
     }
 
-    fn compute_zip_digest(
-        &self,
-        info: &crate::SigningBlockInfo,
-        optional_values: &[&[u8]],
-        algorithm: SigningAlgorithm,
-    ) -> Result<Vec<u8>, SignError> {
-        let central_directory_start = info.start.checked_add(info.size).ok_or_else(|| {
-            SignError::VerificationFailed("HAP signing-block size overflow".to_owned())
-        })?;
-        let eocd_start = self.eocd_start()?;
-        if central_directory_start > eocd_start {
-            return Err(SignError::VerificationFailed(
-                "HAP central directory begins after EOCD".to_owned(),
-            ));
-        }
-        let central_directory = &self.input[central_directory_start..eocd_start];
-        let mut eocd = self.input[eocd_start..].to_vec();
-        let signing_offset = u32::try_from(info.start).map_err(|_| {
-            SignError::VerificationFailed("HAP signing offset exceeds ZIP u32".to_owned())
-        })?;
-        eocd[16..20].copy_from_slice(&signing_offset.to_le_bytes());
-        let mut digest = HapDigestComputer::with_algorithm(
-            &[info.start, 0, central_directory.len(), eocd.len()],
-            algorithm.content_digest(),
-        );
-        digest.update_section(&self.input[..info.start]);
-        digest.update_section(&[]);
-        digest.update_section(central_directory);
-        digest.update_section(&eocd);
-        for value in optional_values {
-            digest.update_optional_block(value);
-        }
-        Ok(digest.finalize())
-    }
-
     fn verify_profile_or_json(profile: &[u8]) -> Result<ProfileContent, SignError> {
         match ProfileVerifier::verify(profile) {
             Ok(verified) => ProfileContent::from_json(&verified.content),
             Err(cms_error) => ProfileContent::from_json(profile).map_err(|_| cms_error),
         }
-    }
-
-    fn eocd_start(&self) -> Result<usize, SignError> {
-        let search_start = self.input.len().saturating_sub(65_557);
-        let relative = self.input[search_start..]
-            .windows(EOCD_MAGIC.len())
-            .rposition(|window| window == EOCD_MAGIC)
-            .ok_or(SignError::InvalidZip("ZIP EOCD was not found"))?;
-        let offset = search_start + relative;
-        let comment_length = Self::read_u16_le(self.input, offset + 20)? as usize;
-        if offset + 22 + comment_length != self.input.len() {
-            return Err(SignError::InvalidZip("invalid ZIP EOCD comment length"));
-        }
-        Ok(offset)
     }
 
     fn block_value(&self, offset: usize, length: usize) -> Result<&'a [u8], SignError> {

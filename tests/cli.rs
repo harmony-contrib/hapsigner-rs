@@ -277,7 +277,7 @@ fn camel_case_aliases_are_accepted() {
 }
 
 #[test]
-fn generate_keypair_refuses_to_replace_a_keystore() {
+fn generate_keypair_requires_force_to_replace_an_alias() {
     let workspace = Workspace::new();
     let args = [
         "generate-keypair",
@@ -576,4 +576,135 @@ fn base64_decode(encoded: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .expect("certificate body is Base64")
+}
+
+#[test]
+fn merge_keystore_preserves_other_aliases_and_rejects_unsafe_replacements() {
+    use hapsigner::{ProfileSigner, ProfileVerifier, SigningAlgorithm, SigningKey};
+    let workspace = Workspace::new();
+    let app_key = include_bytes!("../src/assets/app-key.pk8");
+    let chain = [
+        include_bytes!("../src/assets/app-leaf.der").to_vec(),
+        include_bytes!("../src/assets/app-ca.der").to_vec(),
+        include_bytes!("../src/assets/app-root.der").to_vec(),
+    ];
+    std::fs::write(workspace.path("app.pk8"), app_key).unwrap();
+    std::fs::write(workspace.path("chain.der"), chain.concat()).unwrap();
+
+    for path in ["multi.p12", "multi.jks"] {
+        let import = [
+            "import",
+            "--keystore",
+            path,
+            "--key-alias",
+            "alias_a",
+            "--private-key",
+            "app.pk8",
+            "--cert-chain",
+            "chain.der",
+            "--key-pwd",
+            "first-password",
+        ];
+        let generate = [
+            "generate-keypair",
+            "--keystore",
+            path,
+            "--key-alias",
+            "alias_b",
+            "--key-alg",
+            "ECC",
+            "--key-size",
+            "NIST-P-256",
+            "--key-pwd",
+            "second-password",
+        ];
+        run(&workspace, &import);
+        run(&workspace, &generate);
+        let before = workspace.read(path);
+        let load = |bytes: &[u8], alias: &str, password: &str| {
+            SigningKey::from_keystore(bytes, STORE_PASSWORD, alias, password).unwrap()
+        };
+        let a = load(&before, "alias_a", "first-password");
+        let b = load(&before, "alias_b", "second-password");
+        assert_eq!(a.private_key_der, app_key);
+        assert_eq!(a.cert_chain, chain);
+        assert_eq!(b.cert_chain.len(), 1);
+        assert_ne!(b.cert_chain[0], chain[0]);
+        assert!(
+            SigningKey::from_keystore(&before, STORE_PASSWORD, "alias_b", "first-password")
+                .is_err()
+        );
+        for key in [a, b] {
+            let signed = ProfileSigner::new(key, SigningAlgorithm::EcdsaSha256)
+                .sign(b"{}")
+                .unwrap();
+            assert_eq!(ProfileVerifier::verify(&signed).unwrap().content, b"{}");
+        }
+
+        fails_with(&workspace, &import, "already exists");
+        let mut replace = generate.to_vec();
+        replace[4] = "ALIAS_B";
+        fails_with(&workspace, &replace, "already exists");
+        replace.push("--force");
+        let mut wrong = replace.clone();
+        wrong.extend(["--keystore-pwd", "wrong-password"]);
+        assert!(!raw(&workspace, &wrong).status.success());
+        assert_eq!(workspace.read(path), before);
+
+        run(&workspace, &replace);
+        let after = workspace.read(path);
+        let preserved = load(&after, "alias_a", "first-password");
+        assert_eq!(preserved.private_key_der, app_key);
+        assert_eq!(preserved.cert_chain, chain);
+        assert_ne!(
+            load(&after, "alias_b", "second-password").private_key_der,
+            load(&before, "alias_b", "second-password").private_key_der
+        );
+
+        let mut corrupted = after;
+        corrupted[40] ^= 1;
+        std::fs::write(workspace.path(path), &corrupted).unwrap();
+        assert!(!raw(&workspace, &replace).status.success());
+        assert_eq!(workspace.read(path), corrupted);
+    }
+}
+
+#[test]
+fn generate_ca_appends_a_missing_subject_without_replacing_the_issuer() {
+    let workspace = Workspace::new();
+    let args = [
+        "generate-ca",
+        "--keystore",
+        "shared.pfx",
+        "--key-alias",
+        "root",
+        "--key-alg",
+        "ECC",
+        "--key-size",
+        "NIST-P-256",
+        "--subject",
+        ROOT_SUBJECT,
+        "--basic-constraints-path-len",
+        "1",
+    ];
+    run(&workspace, &args);
+    let root = hapsigner::SigningKey::from_pkcs12(
+        &workspace.read("shared.pfx"),
+        STORE_PASSWORD,
+        "root",
+        KEY_PASSWORD,
+    )
+    .unwrap();
+    let mut sub = args.to_vec();
+    sub[4] = "sub";
+    sub[10] = SUB_SUBJECT;
+    sub[12] = "0";
+    sub.extend(["--issuer-key-alias", "root", "--issuer", ROOT_SUBJECT]);
+    run(&workspace, &sub);
+    let bytes = workspace.read("shared.pfx");
+    let load = |name| {
+        hapsigner::SigningKey::from_pkcs12(&bytes, STORE_PASSWORD, name, KEY_PASSWORD).unwrap()
+    };
+    assert_eq!(load("root").private_key_der, root.private_key_der);
+    assert_ne!(load("sub").private_key_der, root.private_key_der);
 }

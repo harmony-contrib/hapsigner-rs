@@ -78,6 +78,35 @@ signing-block order. Property, profile, and Proof-of-Rotation files are loaded
 verbatim. `profileSigned=0` stores raw JSON; the official tool has no operation
 that synthesizes a Proof-of-Rotation block.
 
+## ZIP64
+
+The file APIs use the same three digest sections for ZIP32 and single-disk
+ZIP64. The last section includes the ZIP64 end record and its locator before
+the classic EOCD and comment. The signed offsets describe the archive before
+insertion of the signing block. On disk, both the ZIP64 directory offset and
+the locator's record offset advance by the block length. Verification restores
+both pointers and any non-sentinel classic offset before hashing.
+
+The reader handles the fixed 56-byte ZIP64 end record, the 20-byte locator,
+conditional size and offset fields in extra field `0x0001`, and data
+descriptors with or without a signature. It checks record ranges and rejects
+multi-disk, inconsistent or extended end records. Reordering entries updates
+the corresponding local-header offsets, including offsets that grow past
+the ZIP32 limit. See [PKWARE APPNOTE sections 4.3 and 4.5](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT).
+
+The [reference device verifier's GetCentralDirectoryOffset](https://github.com/openharmony/security_appverify/blob/78d4b2c274ac33f211217d1cd4980d2faf469c64/interfaces/innerkits/appverify/src/util/hap_signing_block_utils.cpp#L182-L207)
+uses 32-bit offsets and requires the central directory to end at the classic
+EOCD. ZIP64 support is a local extension. If the absolute code-sign property
+offset exceeds 32 bits, this crate writes `0xffffffff` in that field and uses
+the position immediately after the property header. The Merkle tree location
+retains its full 64-bit value. Use ZIP32 for devices running the cited verifier.
+
+`HapSigner::sign_file` and `ApplicationVerifier::verify_file` hash archive
+payloads in bounded buffers. Sorting requires per-entry metadata. The
+application code-sign property includes the Merkle tree for the executable
+prefix, while native libraries need only one pending page per tree level.
+File-backed HNP processing uses a temporary seekable file per nested archive.
+
 ## Signing block
 
 The signing block contains 12-byte little-endian type/length/offset entries,
@@ -264,8 +293,8 @@ platform CSPRNG; the Rust `jks` dependency's `rand` feature is required for
 this and is why it is enabled. Java's six-character minimum applies to the
 store password only, so a short or empty key password is allowed.
 
-PKCS#12 output is a PFX with a single unencrypted `AuthenticatedSafe` holding a
-shrouded key bag and one certificate bag per chain entry. Each bag carries
+Each new PKCS#12 entry adds a data safe to the PFX `AuthenticatedSafe`, with
+a shrouded key bag and one certificate bag per chain entry. Each bag carries
 `friendlyName` and `localKeyId` attributes so Java tooling can associate the
 key with its chain. The key is protected with PBES2 using PBKDF2-HMAC-SHA256
 and AES-256-CBC, and the archive integrity check is an HMAC-SHA256 `MacData`
@@ -280,16 +309,27 @@ Both formats and the generated certificates are verified against JDK 17: the
 official `hap-sign-tool.jar` reads the Rust keystores, issues certificates
 using them, and verifies a HAP signed with a certificate chain produced here.
 
+### Updating existing stores
+
+`merge_keystore` checks the JKS digest or PKCS#12 MAC with the store password
+before updating a file. PKCS#12 MACs using SHA-1, SHA-256, SHA-384 and SHA-512
+are supported. Updates reject unauthenticated PFX files and nested safe bags.
+The writer preserves unrelated encrypted private keys without requesting
+their passwords. Unchanged PKCS#12 safes are copied, and encrypted safes
+affected by replacement are protected again with fresh PBES2 parameters.
+
+Alias lookup is case-insensitive. Only the selected key is decrypted.
+PKCS#12 certificate selection matches the public key and uses `localKeyId`
+and `friendlyName` to distinguish certificates. Issuer names and certificate
+signatures link the leaf to its own chain, including shared CA certificates.
+
+`generate-keypair` and `import` require `--force` to replace an existing
+private-key entry. `generate-ca` reuses an existing key or appends a missing
+subject key. The CLI writes a temporary file in the destination directory,
+syncs it, and atomically installs the completed store.
+
 ## Generation divergences
 
-Three behaviours differ from the official tool deliberately:
-
-- **A keystore file is never merged.** The official `KeyStoreHelper.store`
-  opens an existing keystore, adds the entry, and writes it back without a
-  temporary file. This crate refuses to replace an existing keystore without
-  `--force`, because merging into a populated PKCS#12 archive is not
-  implemented. `generate-ca`, which auto-creates its key, therefore only
-  creates a keystore when the file does not exist yet.
 - **`generate-ca` rejects `--issuer` without `--issuer-key-alias`.** Upstream
   takes the root-CA path in that case and signs a certificate whose issuer name
   differs from its own subject with the same key, producing an identity that

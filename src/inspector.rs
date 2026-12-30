@@ -1,11 +1,12 @@
+use crate::zip::EocdRecord;
 use cms::content_info::ContentInfo;
 use cms::signed_data::SignedData;
 use der::{Decode, Encode};
 use serde_json::Value;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use crate::{signing_block, SignError};
-
-const EOCD_MAGIC: &[u8; 4] = b"PK\x05\x06";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SigningBlockEntry {
@@ -24,6 +25,16 @@ pub enum SigningBlockType {
 }
 
 impl SigningBlockEntry {
+    pub(crate) fn read(&self, input: &mut (impl Read + Seek)) -> Result<Vec<u8>, SignError> {
+        input.seek(SeekFrom::Start(self.offset as u64))?;
+        let mut bytes = Vec::new();
+        input.take(self.length as u64).read_to_end(&mut bytes)?;
+        if bytes.len() != self.length {
+            return Err(SignError::InvalidZip("truncated signing sub-block"));
+        }
+        Ok(bytes)
+    }
+
     pub fn kind(&self) -> SigningBlockType {
         match self.block_type {
             signing_block::BLOCK_ID_SIGNATURE_V1 => SigningBlockType::Signature,
@@ -54,67 +65,96 @@ impl<'a> SigningBlockInspector<'a> {
     }
 
     pub fn inspect(&self) -> Result<SigningBlockInfo, SignError> {
-        let sections = ZipSections::locate(self.hap)?;
-        if sections.sign_start == sections.central_directory_start {
+        Self::inspect_reader(&mut Cursor::new(self.hap)).map(|(info, _)| info)
+    }
+
+    /// Read the ZIP tail and signing-block headers without loading the payload.
+    pub fn inspect_file(path: &Path) -> Result<SigningBlockInfo, SignError> {
+        Self::inspect_reader(&mut fs_err::File::open(path)?).map(|(info, _)| info)
+    }
+
+    pub(crate) fn inspect_reader(
+        input: &mut (impl Read + Seek),
+    ) -> Result<(SigningBlockInfo, EocdRecord), SignError> {
+        let eocd = EocdRecord::read(input)?;
+        let footer_pos = eocd
+            .cd_offset
+            .checked_sub(32)
+            .ok_or(SignError::InvalidZip("HAP has no signing block"))?;
+        let mut footer = [0; 32];
+        input.seek(SeekFrom::Start(footer_pos as u64))?;
+        input.read_exact(&mut footer)?;
+        let version = read_u32(&footer, 28)?;
+        let magic = &footer[12..28];
+        if !((magic == signing_block::MAGIC_V2 && version == 2)
+            || (magic == signing_block::MAGIC_V3 && version == 3))
+        {
             return Err(SignError::InvalidZip("HAP has no signing block"));
         }
-        let central_directory = sections.central_directory_start;
-        let size = read_u64(self.hap, central_directory - 28)? as usize;
-        let version = read_u32(self.hap, central_directory - 4)?;
-        let count = read_u32(self.hap, central_directory - 32)? as usize;
-        let header_size = count
-            .checked_mul(12)
-            .ok_or(SignError::InvalidZip("signing-block header overflow"))?;
-        if sections.sign_start + header_size > central_directory - 32 {
+        let size = usize::try_from(u64::from_le_bytes(footer[4..12].try_into().unwrap()))
+            .map_err(|_| SignError::InvalidZip("invalid signing-block size"))?;
+        if size < 32 || size > eocd.cd_offset {
+            return Err(SignError::InvalidZip("invalid signing-block size"));
+        }
+        let start = eocd.cd_offset - size;
+        let count = read_u32(&footer, 0)? as usize;
+        if count > (size - 32) / 12 {
             return Err(SignError::InvalidZip(
                 "signing-block headers extend beyond payload",
             ));
         }
-
-        let mut blocks = Vec::with_capacity(count);
-        for index in 0..count {
-            let entry = sections.sign_start + index * 12;
-            let block_type = read_u32(self.hap, entry)?;
-            let length = read_u32(self.hap, entry + 4)? as usize;
-            let relative_offset = read_u32(self.hap, entry + 8)? as usize;
-            let offset = sections
-                .sign_start
-                .checked_add(relative_offset)
-                .ok_or(SignError::InvalidZip("signing-block offset overflow"))?;
-            let end = offset
-                .checked_add(length)
-                .ok_or(SignError::InvalidZip("signing-block length overflow"))?;
-            if end > central_directory - 32 {
+        input.seek(SeekFrom::Start(start as u64))?;
+        let mut blocks = Vec::new();
+        for _ in 0..count {
+            let mut header = [0; 12];
+            input.read_exact(&mut header)?;
+            let block_type = read_u32(&header, 0)?;
+            let length = read_u32(&header, 4)? as usize;
+            let relative_offset = read_u32(&header, 8)? as usize;
+            if relative_offset < count * 12
+                || relative_offset
+                    .checked_add(length)
+                    .is_none_or(|end| end > size - 32)
+            {
                 return Err(SignError::InvalidZip(
                     "signing sub-block extends beyond payload",
                 ));
             }
             blocks.push(SigningBlockEntry {
                 block_type,
-                offset,
+                offset: start + relative_offset,
                 length,
             });
         }
-        Ok(SigningBlockInfo {
-            start: sections.sign_start,
-            size,
-            version,
-            blocks,
-        })
+        Ok((
+            SigningBlockInfo {
+                start,
+                size,
+                version,
+                blocks,
+            },
+            eocd,
+        ))
     }
 
     pub fn embedded_profile(&self) -> Result<Value, SignError> {
-        let info = self.inspect()?;
+        Self::read_profile(&mut Cursor::new(self.hap))
+    }
+
+    /// Extract only the embedded profile from a signed ZIP file.
+    pub fn embedded_profile_file(path: &Path) -> Result<Value, SignError> {
+        Self::read_profile(&mut fs_err::File::open(path)?)
+    }
+
+    fn read_profile(input: &mut (impl Read + Seek)) -> Result<Value, SignError> {
+        let (info, _) = Self::inspect_reader(input)?;
         let profile = info
             .blocks
             .iter()
             .find(|entry| entry.block_type == signing_block::BLOCK_ID_PROFILE)
             .ok_or_else(|| SignError::Config("HAP signing block has no profile".into()))?;
-        let bytes = self
-            .hap
-            .get(profile.offset..profile.offset + profile.length)
-            .ok_or(SignError::InvalidZip("profile block range is invalid"))?;
-        let content_info = ContentInfo::from_der(bytes)
+        let bytes = profile.read(input)?;
+        let content_info = ContentInfo::from_der(&bytes)
             .map_err(|error| SignError::DerError(format!("profile ContentInfo: {error}")))?;
         let signed_data = SignedData::from_der(
             &content_info
@@ -132,76 +172,9 @@ impl<'a> SigningBlockInspector<'a> {
     }
 }
 
-struct ZipSections {
-    sign_start: usize,
-    central_directory_start: usize,
-}
-
-impl ZipSections {
-    fn locate(input: &[u8]) -> Result<Self, SignError> {
-        let search_start = input.len().saturating_sub(65_557);
-        let relative = input[search_start..]
-            .windows(EOCD_MAGIC.len())
-            .rposition(|window| window == EOCD_MAGIC)
-            .ok_or(SignError::InvalidZip("ZIP EOCD was not found"))?;
-        let eocd_start = search_start + relative;
-        if eocd_start + 22 > input.len() {
-            return Err(SignError::InvalidZip("truncated ZIP EOCD"));
-        }
-        let comment_length = read_u16(input, eocd_start + 20)? as usize;
-        if eocd_start + 22 + comment_length != input.len() {
-            return Err(SignError::InvalidZip("invalid ZIP EOCD comment length"));
-        }
-        let central_directory_size = read_u32(input, eocd_start + 12)? as usize;
-        let central_directory_start = read_u32(input, eocd_start + 16)? as usize;
-        if central_directory_start.checked_add(central_directory_size) != Some(eocd_start) {
-            return Err(SignError::InvalidZip("invalid ZIP central-directory range"));
-        }
-
-        let mut sign_start = central_directory_start;
-        if central_directory_start >= 32 {
-            let magic = input
-                .get(central_directory_start - 20..central_directory_start - 4)
-                .ok_or(SignError::InvalidZip("truncated signing-block footer"))?;
-            let version = read_u32(input, central_directory_start - 4)?;
-            let recognized = (magic == signing_block::MAGIC_V2 && version == 2)
-                || (magic == signing_block::MAGIC_V3 && version == 3);
-            if recognized {
-                let size = read_u64(input, central_directory_start - 28)? as usize;
-                if size < 32 || size > central_directory_start {
-                    return Err(SignError::InvalidZip("invalid signing-block size"));
-                }
-                sign_start = central_directory_start - size;
-            }
-        }
-        Ok(Self {
-            sign_start,
-            central_directory_start,
-        })
-    }
-}
-
-fn read_u16(input: &[u8], offset: usize) -> Result<u16, SignError> {
-    input
-        .get(offset..offset + 2)
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-        .ok_or(SignError::InvalidZip("unexpected end of u16 field"))
-}
-
 fn read_u32(input: &[u8], offset: usize) -> Result<u32, SignError> {
     input
         .get(offset..offset + 4)
         .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         .ok_or(SignError::InvalidZip("unexpected end of u32 field"))
-}
-
-fn read_u64(input: &[u8], offset: usize) -> Result<u64, SignError> {
-    input
-        .get(offset..offset + 8)
-        .map(|bytes| {
-            u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])
-        })
-        .ok_or(SignError::InvalidZip("unexpected end of u64 field"))
 }
