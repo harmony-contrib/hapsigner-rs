@@ -2,14 +2,51 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [Cargo.toml]
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect a package version change
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: python3 {0}
+        run: |
+          import os, pathlib, subprocess, tomllib
+
+          before = subprocess.check_output(["git", "show", os.environ["BEFORE"] + ":Cargo.toml"], text=True)
+          previous = tomllib.loads(before)["package"]["version"]
+          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
+          if previous == version:
+              print(f"Package version is still {version}. Skipping release.")
+          else:
+              tag = f"refs/tags/v{version}"
+              existing = subprocess.run(["git", "rev-list", "-1", tag], capture_output=True, text=True)
+              if existing.returncode == 0 and existing.stdout.strip() != os.environ["GITHUB_SHA"]:
+                  raise SystemExit(f"{tag} already points to a different commit")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print(f"version={version}", file=output)
+
   build:
     name: Build binary (${{ matrix.target }})
+    needs: version
+    if: needs.version.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +69,7 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
-      RELEASE_TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -55,7 +92,7 @@ jobs:
           cp LICENSE README.md THIRD_PARTY_NOTICES.md package/
           tar -C package -czf "${asset}" "${binary}" LICENSE README.md THIRD_PARTY_NOTICES.md
           tar -xzf "${asset}" -C smoke
-          test "$("./smoke/${binary}" --version)" = "hap-sign ${RELEASE_TAG#v}"
+          test "$("./smoke/${binary}" --version)" = "hap-sign ${VERSION}"
           "./smoke/${binary}" --help
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${asset}" >"${asset}.sha256"
@@ -69,27 +106,50 @@ jobs:
           if-no-files-found: error
           compression-level: 0
   publish:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           pattern: hap-sign-*
-          path: artifacts
+          path: ${{ runner.temp }}/artifacts
           merge-multiple: true
       - name: Verify archive checksums
-        working-directory: artifacts
-        run: sha256sum -c *.sha256
+        working-directory: ${{ runner.temp }}/artifacts
+        run: |
+          checksums=(*.tar.gz.sha256)
+          test "${#checksums[@]}" -eq 6
+          sha256sum -c "${checksums[@]}"
+      - name: Check for a previous crate upload on retry
+        id: crate
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 https://index.crates.io/ha/ps/hapsigner > "$RUNNER_TEMP/versions"
+          if jq -es --arg v "$VERSION" 'any(.[]; .vers == $v)' "$RUNNER_TEMP/versions"; then
+            curl -fsSL --retry 3 "https://static.crates.io/crates/hapsigner/hapsigner-$VERSION.crate" |
+              tar -xzO "hapsigner-$VERSION/.cargo_vcs_info.json" |
+              jq -e --arg sha "$GITHUB_SHA" '.git.sha1 == $sha'
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish hapsigner to crates.io
+        if: steps.crate.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --registry crates-io
       - uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: ${{ runner.temp }}/artifacts/*
           fail_on_unmatched_files: true
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@v1.26.2
@@ -97,7 +157,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo binstall hapsigner --version "=${RELEASE_TAG#v}" --manifest-path Cargo.toml \
+          cargo binstall hapsigner --version "=${VERSION}" \
             --strategies crate-meta-data --no-confirm \
             --install-path "$RUNNER_TEMP/binstall-smoke"
-          test "$("$RUNNER_TEMP/binstall-smoke/hap-sign" --version)" = "hap-sign ${RELEASE_TAG#v}"
+          test "$("$RUNNER_TEMP/binstall-smoke/hap-sign" --version)" = "hap-sign ${VERSION}"

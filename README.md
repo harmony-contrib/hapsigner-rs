@@ -299,18 +299,20 @@ filesystem or environment access.
 
 ## Releasing
 
-Publish a new crate version with `cargo publish --locked` and push a matching
-`v<version>` tag for the same commit. The published crate must contain the
-`package.metadata.binstall` configuration so `cargo binstall hapsigner` can
-find the release assets.
+Open a PR that bumps the package version in `Cargo.toml` and `Cargo.lock`.
+Update the default tag and help text in `install.sh` and keep the library
+example above in sync. Merging the version bump into `main` triggers the
+[Release workflow](.github/workflows/release.yml). Dependency-only changes
+to `Cargo.toml` skip the release.
 
-The [Release workflow](.github/workflows/release.yml) builds all six platform/CPU
-combinations from the tag and verifies each packaged CLI's version and help
-output. After all builds succeed, it verifies the archive checksums, uploads
-the assets, and tests `cargo binstall` against the released manifest and Linux
-binary with source compilation and third-party binary sources disabled.
-The existing `hap-sign-<target>.tar.gz` and `.tar.gz.sha256` asset names remain
-compatible with `install.sh`.
+The workflow builds all six binaries and checks their versions, help output,
+and archive checksums. It then publishes `hapsigner` to crates.io using the
+`CARGO_REGISTRY_TOKEN` Actions secret and creates a GitHub Release tagged
+`v<version>` at the same commit. The final check installs the Linux binary
+with `cargo binstall` using the published crate's metadata.
+
+If a step fails after the crate upload, rerun the failed jobs. The workflow
+skips the upload only if the published crate points to the same commit.
 
 ## Compatibility boundary
 
