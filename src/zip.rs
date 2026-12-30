@@ -3,6 +3,11 @@
 //! Manual ZIP parsing — does not use the `zip` crate, since we need precise
 //! control over the local-header extra field for alignment padding.
 
+mod entry;
+mod eocd;
+use entry::DirectoryFields;
+pub(crate) use eocd::EocdRecord;
+
 use std::cmp::Ordering;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +43,25 @@ pub const ALIGNMENT_NORMAL: usize = 4;
 // Data structures
 // ---------------------------------------------------------------------------
 
+/// Feed a physical range without reconstructing or reordering ZIP entries.
+pub(crate) fn feed_range(
+    input: &mut (impl Read + Seek),
+    offset: usize,
+    len: usize,
+    push: &mut dyn FnMut(&[u8]),
+) -> Result<(), SignError> {
+    input.seek(SeekFrom::Start(offset as u64))?;
+    let mut buffer = vec![0; len.min(STREAM_BUFFER_SIZE)];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(buffer.len());
+        input.read_exact(&mut buffer[..n])?;
+        push(&buffer[..n]);
+        remaining -= n;
+    }
+    Ok(())
+}
+
 /// A single entry parsed from a ZIP file.
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
@@ -55,7 +79,7 @@ pub struct ZipEntry {
     pub method: u16,
     /// True if the file is runnable (.abc or .so extension).
     pub is_runnable: bool,
-    /// Raw central directory entry bytes (verbatim from the source file).
+    /// Central directory record, relocated when entries are aligned.
     pub cd_entry: Vec<u8>,
 }
 
@@ -74,35 +98,22 @@ impl ZipEntryData {
             Self::FileRange { len, .. } => *len,
         }
     }
-
-    fn memory_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Memory(bytes) => Some(bytes),
-            Self::FileRange { .. } => None,
-        }
-    }
 }
 
 impl ZipEntry {
+    fn end_offset(&self, start: usize) -> Result<usize, SignError> {
+        start
+            .checked_add(LOCAL_HEADER_FIXED + self.filename.len() + self.extra.len())
+            .and_then(|n| n.checked_add(self.data.len()))
+            .ok_or(SignError::InvalidZip("ZIP entry end overflow"))
+    }
+
     pub(crate) fn compressed_size(&self) -> Result<usize, SignError> {
-        Ok(HapZip::read_u32(&self.cd_entry, 20)? as usize)
+        Ok(DirectoryFields::parse(&self.cd_entry)?.compressed)
     }
 
     pub(crate) fn uncompressed_size(&self) -> Result<usize, SignError> {
-        Ok(HapZip::read_u32(&self.cd_entry, 24)? as usize)
-    }
-
-    pub(crate) fn data_descriptor_len(&self) -> usize {
-        let flags = u16::from_le_bytes([self.local_header_fixed[6], self.local_header_fixed[7]]);
-        if flags & DATA_DESCRIPTOR_FLAG == 0 {
-            0
-        } else {
-            DATA_DESCRIPTOR_LEN
-        }
-    }
-
-    pub(crate) fn compressed_data_len(&self) -> Result<usize, SignError> {
-        self.compressed_size()
+        Ok(DirectoryFields::parse(&self.cd_entry)?.uncompressed)
     }
 
     pub(crate) fn is_bitmap(&self) -> bool {
@@ -229,29 +240,32 @@ impl<'a> ZipEntryName<'a> {
     }
 }
 
-/// Parsed End of Central Directory record.
-#[derive(Debug, Clone)]
-pub struct EocdRecord {
-    /// Total entries in the central directory.
-    pub total_entries: u16,
-    /// Size of the central directory (bytes).
-    pub cd_size: u32,
-    /// Offset of the central directory from start of disk.
-    pub cd_offset: u32,
-    /// ZIP file comment bytes.
-    pub comment: Vec<u8>,
-}
-
 /// A parsed (and optionally aligned) HAP ZIP file.
 pub struct HapZip {
     pub entries: Vec<ZipEntry>,
     pub eocd: EocdRecord,
-    source_path: Option<PathBuf>,
+    source: Option<ArchiveSource>,
+}
+
+enum ArchiveSource {
+    File(PathBuf),
+    Nested(tempfile::TempPath),
+}
+
+impl ArchiveSource {
+    fn open(&self) -> Result<fs_err::File, SignError> {
+        let path: &Path = match self {
+            Self::File(path) => path,
+            Self::Nested(path) => path,
+        };
+        Ok(fs_err::File::open(path)?)
+    }
 }
 
 pub(crate) struct PreparedSigningSections {
     pub(crate) content_digest: Vec<u8>,
-    pub(crate) cd_bytes: Vec<u8>,
+    cd_size: usize,
+    zip64: bool,
     pub(crate) entries_len: usize,
 }
 
@@ -287,139 +301,107 @@ impl HapZip {
         Self::parse_bytes(Bytes::from(bytes))
     }
 
-    /// Parse an unsigned HAP file without reading the whole archive into
-    /// memory. Entry payloads are stored as byte ranges and streamed later.
+    /// Read metadata only. Entry payloads remain file ranges.
     pub fn parse_file(path: &Path) -> Result<Self, SignError> {
         let mut file = fs_err::File::open(path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < 22 {
-            return Err(SignError::InvalidZip("file too small to be a ZIP"));
-        }
-
-        let tail_len = usize::try_from(file_len.min((22 + 65535) as u64))
-            .map_err(|_| SignError::InvalidZip("ZIP file is too large"))?;
-        let tail_start = file_len - tail_len as u64;
-        file.seek(SeekFrom::Start(tail_start))?;
-        let mut tail = vec![0u8; tail_len];
-        file.read_exact(&mut tail)?;
-        let eocd = find_eocd(&tail)?;
-
-        let cd_start = eocd.cd_offset as u64;
-        let cd_size = eocd.cd_size as usize;
-        if cd_start + cd_size as u64 > file_len {
-            return Err(SignError::InvalidZip(
-                "central directory extends beyond file",
-            ));
-        }
-        file.seek(SeekFrom::Start(cd_start))?;
-        let mut cd = vec![0u8; cd_size];
-        file.read_exact(&mut cd)?;
-
-        let entries = Self::parse_file_entries(&mut file, &cd, &eocd, file_len)?;
-        Ok(HapZip {
-            entries,
-            eocd,
-            source_path: Some(path.to_path_buf()),
-        })
+        let mut zip = Self::parse_reader(&mut file, None)?;
+        zip.source = Some(ArchiveSource::File(path.to_path_buf()));
+        Ok(zip)
     }
 
     fn parse_bytes(bytes: Bytes) -> Result<Self, SignError> {
-        let raw = bytes.as_ref();
-        let eocd = find_eocd(raw)?;
+        Self::parse_reader(&mut std::io::Cursor::new(&bytes[..]), Some(&bytes))
+    }
 
-        // Parse central directory to get the list of entries + their offsets.
-        let cd_start = eocd.cd_offset as usize;
-        let cd_end = cd_start + eocd.cd_size as usize;
-        if cd_end > raw.len() {
-            return Err(SignError::InvalidZip(
-                "central directory extends beyond file",
-            ));
-        }
-
-        let mut entries = Vec::with_capacity(eocd.total_entries as usize);
-        let mut pos = cd_start;
-
+    fn parse_reader(
+        input: &mut (impl Read + Seek),
+        memory: Option<&Bytes>,
+    ) -> Result<Self, SignError> {
+        let eocd = EocdRecord::read(input)?;
+        let mut entries = Vec::new();
+        let mut pos = eocd.cd_offset;
+        let cd_end = pos + eocd.cd_size;
         for _ in 0..eocd.total_entries {
-            if pos + 46 > raw.len() {
+            if cd_end - pos < 46 {
                 return Err(SignError::InvalidZip("central directory entry too short"));
             }
-            let sig = Self::read_u32(raw, pos)?;
-            if sig != CENTRAL_DIR_SIG {
+            input.seek(SeekFrom::Start(pos as u64))?;
+            let mut cd_entry = vec![0; 46];
+            input.read_exact(&mut cd_entry)?;
+            if Self::read_u32(&cd_entry, 0)? != CENTRAL_DIR_SIG {
                 return Err(SignError::InvalidZip(
                     "central directory signature mismatch",
                 ));
             }
-
-            let method = Self::read_u16(raw, pos + 10)?;
-            let fn_len = Self::read_u16(raw, pos + 28)? as usize;
-            let ef_len = Self::read_u16(raw, pos + 30)? as usize;
-            let cm_len = Self::read_u16(raw, pos + 32)? as usize;
-            let local_offset = Self::read_u32(raw, pos + 42)?;
-
-            let cd_entry_len = 46 + fn_len + ef_len + cm_len;
-            if pos + cd_entry_len > raw.len() {
+            let method = Self::read_u16(&cd_entry, 10)?;
+            let name_len = Self::read_u16(&cd_entry, 28)? as usize;
+            let len = 46
+                + name_len
+                + Self::read_u16(&cd_entry, 30)? as usize
+                + Self::read_u16(&cd_entry, 32)? as usize;
+            if len > cd_end - pos {
                 return Err(SignError::InvalidZip(
                     "central directory entry data out of bounds",
                 ));
             }
-
-            let cd_entry = raw[pos..pos + cd_entry_len].to_vec();
-            let name_bytes = raw[pos + 46..pos + 46 + fn_len].to_vec();
-            let name = String::from_utf8_lossy(&name_bytes).into_owned();
-
-            pos += cd_entry_len;
-
-            // Now parse the local file header at local_offset.
-            let lh_pos = local_offset as usize;
-            if lh_pos + LOCAL_HEADER_FIXED > raw.len() {
+            cd_entry.resize(len, 0);
+            input.read_exact(&mut cd_entry[46..])?;
+            pos += len;
+            let name = String::from_utf8_lossy(&cd_entry[46..46 + name_len]).into_owned();
+            let fields = DirectoryFields::parse(&cd_entry)?;
+            let offset = fields.offset;
+            if offset
+                .checked_add(LOCAL_HEADER_FIXED)
+                .is_none_or(|end| end > eocd.cd_offset)
+            {
                 return Err(SignError::InvalidZip("local header offset out of bounds"));
             }
-            let lh_sig = Self::read_u32(raw, lh_pos)?;
-            if lh_sig != LOCAL_FILE_HEADER_SIG {
+            input.seek(SeekFrom::Start(offset as u64))?;
+            let mut local_header_fixed = [0; LOCAL_HEADER_FIXED];
+            input.read_exact(&mut local_header_fixed)?;
+            if Self::read_u32(&local_header_fixed, 0)? != LOCAL_FILE_HEADER_SIG {
                 return Err(SignError::InvalidZip(
                     "local file header signature mismatch",
                 ));
             }
-
-            let lh_fn_len = Self::read_u16(raw, lh_pos + 26)? as usize;
-            let lh_ef_len = Self::read_u16(raw, lh_pos + 28)? as usize;
-
-            let mut local_header_fixed = [0u8; LOCAL_HEADER_FIXED];
-            local_header_fixed.copy_from_slice(&raw[lh_pos..lh_pos + LOCAL_HEADER_FIXED]);
-
-            let filename_bytes =
-                raw[lh_pos + LOCAL_HEADER_FIXED..lh_pos + LOCAL_HEADER_FIXED + lh_fn_len].to_vec();
-            let extra_bytes = raw[lh_pos + LOCAL_HEADER_FIXED + lh_fn_len
-                ..lh_pos + LOCAL_HEADER_FIXED + lh_fn_len + lh_ef_len]
-                .to_vec();
-
-            let header_end = lh_pos + LOCAL_HEADER_FIXED + lh_fn_len + lh_ef_len;
-            if header_end > raw.len() {
-                return Err(SignError::InvalidZip(
-                    "local header variable data out of bounds",
-                ));
-            }
-
-            let data_start = header_end;
-            let data_size = Self::entry_payload_len(&cd_entry, &local_header_fixed, |offset| {
-                let absolute_offset = data_start.checked_add(offset).ok_or(
-                    SignError::InvalidZip("data descriptor offset out of bounds"),
+            let mut filename = vec![0; Self::read_u16(&local_header_fixed, 26)? as usize];
+            let mut extra = vec![0; Self::read_u16(&local_header_fixed, 28)? as usize];
+            input.read_exact(&mut filename)?;
+            input.read_exact(&mut extra)?;
+            let start = offset
+                .checked_add(LOCAL_HEADER_FIXED + filename.len() + extra.len())
+                .ok_or(SignError::InvalidZip("local header length overflow"))?;
+            let end = start
+                .checked_add(fields.compressed)
+                .filter(|&end| end <= eocd.cd_offset)
+                .ok_or(SignError::InvalidZip("file data extends beyond entries"))?;
+            let mut len = fields.compressed;
+            if Self::read_u16(&local_header_fixed, 6)? & DATA_DESCRIPTOR_FLAG != 0 {
+                let wide = fields.wide_sizes
+                    || Self::read_u32(&local_header_fixed, 18)? == u32::MAX
+                    || Self::read_u32(&local_header_fixed, 22)? == u32::MAX;
+                let descriptor = Self::descriptor_len(
+                    input,
+                    end,
+                    eocd.cd_offset - end,
+                    &fields,
+                    wide,
+                    Self::read_u32(&cd_entry, 16)?,
                 )?;
-                Self::read_u32(raw, absolute_offset)
-            })?;
-
-            if data_start + data_size > raw.len() {
-                return Err(SignError::InvalidZip("file data extends beyond file"));
+                len += descriptor;
             }
-
-            let data = ZipEntryData::Memory(bytes.slice(data_start..data_start + data_size));
-
+            let data = match memory {
+                Some(bytes) => ZipEntryData::Memory(bytes.slice(start..start + len)),
+                None => ZipEntryData::FileRange {
+                    offset: start as u64,
+                    len,
+                },
+            };
             let is_runnable = ZipEntryName::new(&name).is_runnable();
-
             entries.push(ZipEntry {
                 local_header_fixed,
-                filename: filename_bytes,
-                extra: extra_bytes,
+                filename,
+                extra,
                 data,
                 name,
                 method,
@@ -427,136 +409,54 @@ impl HapZip {
                 cd_entry,
             });
         }
-
-        Ok(HapZip {
+        if pos != cd_end {
+            return Err(SignError::InvalidZip(
+                "central directory size does not match entry count",
+            ));
+        }
+        Ok(Self {
             entries,
             eocd,
-            source_path: None,
+            source: None,
         })
     }
 
-    fn parse_file_entries(
-        file: &mut fs_err::File,
-        cd: &[u8],
-        eocd: &EocdRecord,
-        file_len: u64,
-    ) -> Result<Vec<ZipEntry>, SignError> {
-        let mut entries = Vec::with_capacity(eocd.total_entries as usize);
-        let mut pos = 0usize;
-
-        for _ in 0..eocd.total_entries {
-            if pos + 46 > cd.len() {
-                return Err(SignError::InvalidZip("central directory entry too short"));
-            }
-            let sig = Self::read_u32(cd, pos)?;
-            if sig != CENTRAL_DIR_SIG {
-                return Err(SignError::InvalidZip(
-                    "central directory signature mismatch",
-                ));
-            }
-
-            let method = Self::read_u16(cd, pos + 10)?;
-            let fn_len = Self::read_u16(cd, pos + 28)? as usize;
-            let ef_len = Self::read_u16(cd, pos + 30)? as usize;
-            let cm_len = Self::read_u16(cd, pos + 32)? as usize;
-            let local_offset = Self::read_u32(cd, pos + 42)?;
-
-            let cd_entry_len = 46 + fn_len + ef_len + cm_len;
-            if pos + cd_entry_len > cd.len() {
-                return Err(SignError::InvalidZip(
-                    "central directory entry data out of bounds",
-                ));
-            }
-
-            let cd_entry = cd[pos..pos + cd_entry_len].to_vec();
-            let name_bytes = cd[pos + 46..pos + 46 + fn_len].to_vec();
-            let name = String::from_utf8_lossy(&name_bytes).into_owned();
-            pos += cd_entry_len;
-
-            let lh_pos = local_offset as u64;
-            if lh_pos + LOCAL_HEADER_FIXED as u64 > file_len {
-                return Err(SignError::InvalidZip("local header offset out of bounds"));
-            }
-            file.seek(SeekFrom::Start(lh_pos))?;
-            let mut local_header_fixed = [0u8; LOCAL_HEADER_FIXED];
-            file.read_exact(&mut local_header_fixed)?;
-            if u32::from_le_bytes([
-                local_header_fixed[0],
-                local_header_fixed[1],
-                local_header_fixed[2],
-                local_header_fixed[3],
-            ]) != LOCAL_FILE_HEADER_SIG
-            {
-                return Err(SignError::InvalidZip(
-                    "local file header signature mismatch",
-                ));
-            }
-
-            let lh_fn_len =
-                u16::from_le_bytes([local_header_fixed[26], local_header_fixed[27]]) as usize;
-            let lh_ef_len =
-                u16::from_le_bytes([local_header_fixed[28], local_header_fixed[29]]) as usize;
-            let mut filename_bytes = vec![0u8; lh_fn_len];
-            file.read_exact(&mut filename_bytes)?;
-            let mut extra_bytes = vec![0u8; lh_ef_len];
-            file.read_exact(&mut extra_bytes)?;
-
-            let data_start =
-                lh_pos + LOCAL_HEADER_FIXED as u64 + lh_fn_len as u64 + lh_ef_len as u64;
-            let data_size = Self::entry_payload_len(&cd_entry, &local_header_fixed, |offset| {
-                let offset = u64::try_from(offset)
-                    .map_err(|_| SignError::InvalidZip("data descriptor offset out of bounds"))?;
-                let absolute_offset = data_start.checked_add(offset).ok_or(
-                    SignError::InvalidZip("data descriptor offset out of bounds"),
-                )?;
-                file.seek(SeekFrom::Start(absolute_offset))?;
-                let mut sig = [0u8; 4];
-                file.read_exact(&mut sig)?;
-                Ok(u32::from_le_bytes(sig))
-            })?;
-            if data_start + data_size as u64 > file_len {
-                return Err(SignError::InvalidZip("file data extends beyond file"));
-            }
-
-            let is_runnable = ZipEntryName::new(&name).is_runnable();
-            entries.push(ZipEntry {
-                local_header_fixed,
-                filename: filename_bytes,
-                extra: extra_bytes,
-                data: ZipEntryData::FileRange {
-                    offset: data_start,
-                    len: data_size,
-                },
-                name,
-                method,
-                is_runnable,
-                cd_entry,
-            });
-        }
-
-        Ok(entries)
-    }
-
-    fn entry_payload_len(
-        cd_entry: &[u8],
-        local_header_fixed: &[u8; LOCAL_HEADER_FIXED],
-        mut read_u32_at: impl FnMut(usize) -> Result<u32, SignError>,
+    fn descriptor_len(
+        input: &mut (impl Read + Seek),
+        offset: usize,
+        available: usize,
+        fields: &DirectoryFields,
+        wide: bool,
+        crc: u32,
     ) -> Result<usize, SignError> {
-        let compressed_size = Self::read_u32(cd_entry, 20)? as usize;
-        let flags = u16::from_le_bytes([local_header_fixed[6], local_header_fixed[7]]);
-        if flags & DATA_DESCRIPTOR_FLAG == 0 {
-            return Ok(compressed_size);
+        input.seek(SeekFrom::Start(offset as u64))?;
+        let mut buf = [0; 24];
+        let bytes = &mut buf[..available.min(24)];
+        input.read_exact(bytes)?;
+        // The signature is optional. Check CRC and both lengths to disambiguate
+        // a CRC equal to the signature and small files written in ZIP64 mode.
+        for prefix in [4usize, 0] {
+            if prefix == 4 && Self::read_u32(bytes, 0)? != DATA_DESCRIPTOR_SIG {
+                continue;
+            }
+            if Self::read_u32(bytes, prefix)? != crc {
+                continue;
+            }
+            let sizes = &bytes[prefix + 4..];
+            if (wide || sizes.len() >= 16)
+                && eocd::read_size(sizes, 0)? == fields.compressed
+                && eocd::read_size(sizes, 8)? == fields.uncompressed
+            {
+                return Ok(prefix + 20);
+            }
+            if !wide
+                && Self::read_u32(sizes, 0)? as usize == fields.compressed
+                && Self::read_u32(sizes, 4)? as usize == fields.uncompressed
+            {
+                return Ok(prefix + DATA_DESCRIPTOR_LEN - 4);
+            }
         }
-
-        let descriptor_offset = compressed_size;
-        let signature = read_u32_at(descriptor_offset)?;
-        if signature != DATA_DESCRIPTOR_SIG {
-            return Err(SignError::InvalidZip("data descriptor signature mismatch"));
-        }
-
-        compressed_size
-            .checked_add(DATA_DESCRIPTOR_LEN)
-            .ok_or(SignError::InvalidZip("ZIP entry payload is too large"))
+        Err(SignError::InvalidZip("invalid ZIP data descriptor"))
     }
 
     /// Sort entries like `developtools_hapsigner` `Zip.sort()`:
@@ -586,8 +486,10 @@ impl HapZip {
         let mut first_unrunnable_file = true;
 
         for entry in &mut self.entries {
+            entry.relocate(current_offset)?;
             if entry.method != METHOD_STORED && !first_unrunnable_file {
-                break;
+                current_offset = entry.end_offset(current_offset)?;
+                continue;
             }
 
             let alignment =
@@ -604,7 +506,9 @@ impl HapZip {
 
             let fn_len = entry.filename.len();
             let header_before_data = LOCAL_HEADER_FIXED + fn_len + entry.extra.len();
-            let data_start = current_offset + header_before_data;
+            let data_start = current_offset
+                .checked_add(header_before_data)
+                .ok_or(SignError::InvalidZip("ZIP entry offset overflow"))?;
 
             let remainder = data_start % alignment;
             let needed_padding = if remainder == 0 {
@@ -618,9 +522,7 @@ impl HapZip {
                 entry.set_extra_len(new_extra_len)?;
             }
 
-            let total_entry_size =
-                LOCAL_HEADER_FIXED + entry.filename.len() + entry.extra.len() + entry.data.len();
-            current_offset += total_entry_size;
+            current_offset = entry.end_offset(current_offset)?;
         }
         Ok(())
     }
@@ -722,12 +624,25 @@ impl HapZip {
     /// - EOCD section with the CD offset set to the signing block offset.
     #[cfg(test)]
     pub fn sections_for_signing(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let (entries_bytes, cd_bytes, _cd_offset) = self
-            .build_entries_and_cd(0)
-            .expect("memory-backed test archive");
-        let eocd_for_signing = self.build_eocd_for_signing(entries_bytes.len(), &cd_bytes);
-
-        (entries_bytes, cd_bytes, eocd_for_signing)
+        let mut entries = Vec::new();
+        let sections = self
+            .write_entries_and_content_digest(&mut entries, &[])
+            .unwrap();
+        let cd = self
+            .entries
+            .iter()
+            .flat_map(|entry| entry.cd_entry.iter().copied())
+            .collect();
+        let end = self
+            .eocd
+            .encode(
+                self.entries.len(),
+                sections.cd_size,
+                entries.len(),
+                sections.zip64,
+            )
+            .unwrap();
+        (entries, cd, end)
     }
 
     /// Compute the content digest for initial signing without materializing the
@@ -744,76 +659,26 @@ impl HapZip {
         &self,
         optional_block_values: &[&[u8]],
     ) -> Result<Vec<u8>, SignError> {
-        self.content_digest_for_signing_with_algorithm(
-            optional_block_values,
-            crate::ContentDigestAlgorithm::Sha256,
-        )
+        Ok(self
+            .write_entries_and_content_digest(&mut std::io::sink(), optional_block_values)?
+            .content_digest)
     }
 
-    pub(crate) fn content_digest_for_signing_with_algorithm(
-        &self,
-        optional_block_values: &[&[u8]],
-        algorithm: crate::ContentDigestAlgorithm,
-    ) -> Result<Vec<u8>, SignError> {
-        let (entry_offsets, entries_len) = self.entry_offsets();
-        let cd_bytes = self.build_cd(&entry_offsets);
-        let eocd_for_signing = self.build_eocd_for_signing(entries_len, &cd_bytes);
-
-        let mut digest = digest::HapDigestComputer::with_algorithm(
-            &[entries_len, 0, cd_bytes.len(), eocd_for_signing.len()],
-            algorithm,
-        );
-        digest.try_update_section_pieces(entries_len, |push| {
-            self.try_for_each_entry_section_piece(push)
-        })?;
-        digest.update_section(&[]);
-        digest.update_section(&cd_bytes);
-        digest.update_section(&eocd_for_signing);
-        for value in optional_block_values {
-            digest.update_optional_block(value);
-        }
-        Ok(digest.finalize())
-    }
-
-    /// Insert signing block between entries and CD, return final signed HAP bytes.
+    #[cfg(test)]
     pub fn with_signing_block(&self, signing_block: &[u8]) -> Result<Vec<u8>, SignError> {
-        let (entries_bytes, cd_bytes, _) = self.build_entries_and_cd(signing_block.len())?;
-        let cd_offset = entries_bytes.len() + signing_block.len();
-        let eocd_bytes = self.build_eocd(cd_offset as u32, &cd_bytes);
-
-        let mut result = Vec::with_capacity(
-            entries_bytes.len() + signing_block.len() + cd_bytes.len() + eocd_bytes.len(),
-        );
-        result.extend_from_slice(&entries_bytes);
-        result.extend_from_slice(signing_block);
-        result.extend_from_slice(&cd_bytes);
-        result.extend_from_slice(&eocd_bytes);
-        Ok(result)
+        let mut out = Vec::new();
+        self.write_with_signing_block(&mut out, signing_block)?;
+        Ok(out)
     }
 
-    /// Insert signing block between entries and CD, writing the signed HAP bytes
-    /// directly to the supplied writer.
     #[cfg(test)]
     pub fn write_with_signing_block<W: Write>(
         &self,
         writer: &mut W,
         signing_block: &[u8],
     ) -> Result<(), SignError> {
-        let (entry_offsets, entries_len) = self.entry_offsets();
-        let cd_bytes = self.build_cd(&entry_offsets);
-        let cd_offset = entries_len + signing_block.len();
-        let eocd_bytes = self.build_eocd(cd_offset as u32, &cd_bytes);
-
-        for entry in &self.entries {
-            writer.write_all(&entry.local_header_fixed)?;
-            writer.write_all(&entry.filename)?;
-            writer.write_all(&entry.extra)?;
-            self.write_entry_data(writer, entry)?;
-        }
-        writer.write_all(signing_block)?;
-        writer.write_all(&cd_bytes)?;
-        writer.write_all(&eocd_bytes)?;
-        Ok(())
+        let sections = self.write_entries_and_content_digest(writer, &[])?;
+        self.write_signing_block_and_directory(writer, signing_block, sections)
     }
 
     #[cfg(test)]
@@ -835,20 +700,33 @@ impl HapZip {
         optional_block_values: &[&[u8]],
         algorithm: crate::ContentDigestAlgorithm,
     ) -> Result<PreparedSigningSections, SignError> {
-        let (entry_offsets, entries_len) = self.entry_offsets();
-        let cd_bytes = self.build_cd(&entry_offsets);
-        let eocd_for_signing = self.build_eocd_for_signing(entries_len, &cd_bytes);
+        let entries_len = self.entries_len()?;
+        let cd_size = self
+            .entries
+            .iter()
+            .map(|entry| entry.cd_entry.len())
+            .sum::<usize>();
+        // Choose the trailer before hashing. Include the known optional blocks
+        // and reserve a chunk for the CMS signature near the ZIP32 boundary.
+        let projected = optional_block_values
+            .iter()
+            .fold(entries_len.saturating_add(cd_size), |len, value| {
+                len.saturating_add(value.len())
+            });
+        let zip64 = self.eocd.zip64
+            || self.entries.len() >= u16::MAX as usize
+            || projected.saturating_add(digest::CHUNK_SIZE) >= u32::MAX as usize;
+        let eocd_for_signing = self
+            .eocd
+            .encode(self.entries.len(), cd_size, entries_len, zip64)?;
 
-        let mut source_file = match &self.source_path {
-            Some(source_path) => Some(fs_err::File::open(source_path)?),
-            None => None,
-        };
+        let mut source_file = self.open_source()?;
         let mut read_buffer = vec![0u8; STREAM_BUFFER_SIZE];
 
         let mut digest = digest::HapDigestComputer::with_algorithm(
-            &[entries_len, 0, cd_bytes.len(), eocd_for_signing.len()],
+            &[entries_len, cd_size, eocd_for_signing.len()],
             algorithm,
-        );
+        )?;
         digest.try_update_section_pieces(entries_len, |push| {
             for entry in &self.entries {
                 writer.write_all(&entry.local_header_fixed)?;
@@ -867,8 +745,11 @@ impl HapZip {
             }
             Ok::<(), SignError>(())
         })?;
-        digest.update_section(&[]);
-        digest.update_section(&cd_bytes);
+        digest.update_section_pieces(cd_size, |push| {
+            for entry in &self.entries {
+                push(&entry.cd_entry);
+            }
+        });
         digest.update_section(&eocd_for_signing);
         for value in optional_block_values {
             digest.update_optional_block(value);
@@ -876,7 +757,8 @@ impl HapZip {
 
         Ok(PreparedSigningSections {
             content_digest: digest.finalize(),
-            cd_bytes,
+            cd_size,
+            zip64,
             entries_len,
         })
     }
@@ -887,71 +769,39 @@ impl HapZip {
         signing_block: &[u8],
         sections: PreparedSigningSections,
     ) -> Result<(), SignError> {
-        let cd_offset = sections.entries_len + signing_block.len();
-        let eocd_bytes = self.build_eocd(cd_offset as u32, &sections.cd_bytes);
+        let cd_offset = sections
+            .entries_len
+            .checked_add(signing_block.len())
+            .ok_or(SignError::InvalidZip(
+                "ZIP central directory offset overflow",
+            ))?;
+        let end = self.eocd.encode(
+            self.entries.len(),
+            sections.cd_size,
+            cd_offset,
+            sections.zip64,
+        )?;
         writer.write_all(signing_block)?;
-        writer.write_all(&sections.cd_bytes)?;
-        writer.write_all(&eocd_bytes)?;
+        for entry in &self.entries {
+            writer.write_all(&entry.cd_entry)?;
+        }
+        writer.write_all(&end)?;
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
-
-    /// Build the serialized entries and (updated) central directory.
-    /// `signing_block_len` is added to the CD offset base (for final assembly).
-    fn build_entries_and_cd(
-        &self,
-        signing_block_len: usize,
-    ) -> Result<(Vec<u8>, Vec<u8>, usize), SignError> {
-        let mut entries_bytes = Vec::new();
-        let mut entry_offsets = Vec::with_capacity(self.entries.len());
-
-        // Serialize all entries and track their actual offsets.
-        for entry in &self.entries {
-            let this_offset = entries_bytes.len();
-            entry_offsets.push(this_offset);
-
-            // Local file header
-            entries_bytes.extend_from_slice(&entry.local_header_fixed);
-            entries_bytes.extend_from_slice(&entry.filename);
-            entries_bytes.extend_from_slice(&entry.extra);
-            // File data
-            let data = entry.data.memory_bytes().ok_or(SignError::InvalidZip(
-                "in-memory signing received a file-backed ZIP entry",
-            ))?;
-            entries_bytes.extend_from_slice(data);
-        }
-
-        let cd_base = entries_bytes.len() + signing_block_len;
-        let cd_bytes = self.build_cd(&entry_offsets);
-
-        Ok((entries_bytes, cd_bytes, cd_base))
-    }
-
-    fn entry_offsets(&self) -> (Vec<usize>, usize) {
-        let mut offsets = Vec::with_capacity(self.entries.len());
-        let mut current_offset = 0usize;
-        for entry in &self.entries {
-            offsets.push(current_offset);
-            current_offset +=
-                LOCAL_HEADER_FIXED + entry.filename.len() + entry.extra.len() + entry.data.len();
-        }
-        (offsets, current_offset)
-    }
-
-    pub(crate) fn entries_len(&self) -> usize {
-        self.entry_offsets().1
+    pub(crate) fn entries_len(&self) -> Result<usize, SignError> {
+        self.entries
+            .iter()
+            .try_fold(0, |offset, entry| entry.end_offset(offset))
     }
 
     pub(crate) fn entry_data_offset(&self, entry_index: usize) -> Result<usize, SignError> {
-        let (offsets, _) = self.entry_offsets();
         let entry = self
             .entries
             .get(entry_index)
             .ok_or(SignError::InvalidZip("ZIP entry index out of bounds"))?;
-        Ok(offsets[entry_index] + LOCAL_HEADER_FIXED + entry.filename.len() + entry.extra.len())
+        let offset = DirectoryFields::parse(&entry.cd_entry)?.offset;
+        Ok(entry.end_offset(offset)? - entry.data.len())
     }
 
     pub(crate) fn code_sign_data_size(&self) -> Result<usize, SignError> {
@@ -982,10 +832,7 @@ impl HapZip {
         push: &mut dyn FnMut(&[u8]),
     ) -> Result<(), SignError> {
         let mut observed = 0usize;
-        let mut source_file = match &self.source_path {
-            Some(source_path) => Some(fs_err::File::open(source_path)?),
-            None => None,
-        };
+        let mut source_file = self.open_source()?;
         let mut read_buffer = vec![0u8; STREAM_BUFFER_SIZE];
 
         for entry in &self.entries {
@@ -1024,42 +871,48 @@ impl HapZip {
             .collect()
     }
 
-    pub(crate) fn read_uncompressed_entry(&self, name: &str) -> Result<Vec<u8>, SignError> {
-        let entry = self
-            .entries
+    pub(crate) fn open_source(&self) -> Result<Option<fs_err::File>, SignError> {
+        self.source.as_ref().map(ArchiveSource::open).transpose()
+    }
+
+    fn entry(&self, name: &str) -> Result<&ZipEntry, SignError> {
+        self.entries
             .iter()
             .find(|entry| entry.name == name)
-            .ok_or(SignError::InvalidZip("ZIP entry not found"))?;
-        let compressed = self.read_entry_compressed_data(entry)?;
-        let expected_len = entry.uncompressed_size()?;
+            .ok_or(SignError::InvalidZip("ZIP entry not found"))
+    }
+
+    fn entry_reader(&self, entry: &ZipEntry) -> Result<Box<dyn Read>, SignError> {
+        let len = entry.compressed_size()?;
+        let reader: Box<dyn Read> = match &entry.data {
+            ZipEntryData::Memory(bytes) => Box::new(std::io::Cursor::new(bytes.slice(..len))),
+            ZipEntryData::FileRange { offset, .. } => {
+                let mut file = self
+                    .open_source()?
+                    .ok_or(SignError::InvalidZip("missing ZIP source file"))?;
+                file.seek(SeekFrom::Start(*offset))?;
+                Box::new(file.take(len as u64))
+            }
+        };
         match entry.method {
-            METHOD_STORED => {
-                if compressed.len() != expected_len {
-                    return Err(SignError::InvalidZip("stored ZIP entry size mismatch"));
-                }
-                Ok(compressed)
-            }
-            METHOD_DEFLATE => {
-                let mut decoder = DeflateDecoder::new(compressed.as_slice());
-                let mut output = Vec::with_capacity(expected_len);
-                decoder.read_to_end(&mut output)?;
-                if output.len() != expected_len {
-                    return Err(SignError::InvalidZip("deflated ZIP entry size mismatch"));
-                }
-                Ok(output)
-            }
+            METHOD_STORED => Ok(reader),
+            METHOD_DEFLATE => Ok(Box::new(DeflateDecoder::new(reader))),
             _ => Err(SignError::InvalidZip(
                 "unsupported ZIP compression method for code signing",
             )),
         }
     }
 
+    pub(crate) fn read_uncompressed_entry(&self, name: &str) -> Result<Vec<u8>, SignError> {
+        let mut data = Vec::new();
+        self.try_for_each_uncompressed_entry_piece(name, &mut |bytes| {
+            data.extend_from_slice(bytes)
+        })?;
+        Ok(data)
+    }
+
     pub(crate) fn uncompressed_entry_size(&self, name: &str) -> Result<usize, SignError> {
-        self.entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .ok_or(SignError::InvalidZip("ZIP entry not found"))?
-            .uncompressed_size()
+        self.entry(name)?.uncompressed_size()
     }
 
     pub(crate) fn try_for_each_uncompressed_entry_piece(
@@ -1067,56 +920,55 @@ impl HapZip {
         name: &str,
         push: &mut dyn FnMut(&[u8]),
     ) -> Result<(), SignError> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .ok_or(SignError::InvalidZip("ZIP entry not found"))?;
-        let compressed_len = entry.compressed_data_len()?;
-        let expected_len = entry.uncompressed_size()?;
-        let observed_len = match (&entry.data, entry.method) {
-            (ZipEntryData::Memory(bytes), METHOD_STORED) => {
-                push(&bytes[..compressed_len]);
-                compressed_len
-            }
-            (ZipEntryData::Memory(bytes), METHOD_DEFLATE) => {
-                let mut decoder = DeflateDecoder::new(&bytes[..compressed_len]);
-                Self::read_to_pieces(&mut decoder, push)?
-            }
-            (ZipEntryData::FileRange { offset, .. }, method) => {
-                let Some(source_path) = &self.source_path else {
-                    return Err(SignError::InvalidZip(
-                        "file-backed ZIP entry is missing a source path",
-                    ));
-                };
-                let mut file = fs_err::File::open(source_path)?;
-                file.seek(SeekFrom::Start(*offset))?;
-                let mut range = file.take(compressed_len as u64);
-                match method {
-                    METHOD_STORED => Self::read_to_pieces(&mut range, push)?,
-                    METHOD_DEFLATE => {
-                        let mut decoder = DeflateDecoder::new(range);
-                        Self::read_to_pieces(&mut decoder, push)?
-                    }
-                    _ => {
-                        return Err(SignError::InvalidZip(
-                            "unsupported ZIP compression method for code signing",
-                        ));
-                    }
-                }
-            }
-            _ => {
-                return Err(SignError::InvalidZip(
-                    "unsupported ZIP compression method for code signing",
-                ));
-            }
-        };
-        if observed_len != expected_len {
+        let entry = self.entry(name)?;
+        let mut reader = self.entry_reader(entry)?;
+        let mut remaining = entry.uncompressed_size()?;
+        let mut buffer = vec![0; remaining.min(STREAM_BUFFER_SIZE)];
+        while remaining != 0 {
+            let n = remaining.min(buffer.len());
+            reader.read_exact(&mut buffer[..n])?;
+            push(&buffer[..n]);
+            remaining -= n;
+        }
+        if reader.read(&mut [0])? != 0 {
             return Err(SignError::InvalidZip(
                 "uncompressed ZIP entry size does not match metadata",
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn is_elf(&self, entry: &ZipEntry) -> Result<bool, SignError> {
+        if entry.uncompressed_size()? < 4 {
+            return Ok(false);
+        }
+        let mut magic = [0; 4];
+        self.entry_reader(entry)?.read_exact(&mut magic)?;
+        Ok(&magic == b"\x7fELF")
+    }
+
+    /// A compressed nested ZIP needs a seekable backing store for its directory
+    /// and parallel inner readers. Keep it alive only while this HNP is in use.
+    pub(crate) fn open_hnp(&self, name: &str) -> Result<Self, SignError> {
+        let parse = || {
+            if self.source.is_none() {
+                return Self::parse_owned(self.read_uncompressed_entry(name)?);
+            }
+            let entry = self.entry(name)?;
+            let size = entry.uncompressed_size()? as u64;
+            let mut reader = self.entry_reader(entry)?.take(size.saturating_add(1));
+            let mut temporary = tempfile::NamedTempFile::new()?;
+            if std::io::copy(&mut reader, &mut temporary)? != size {
+                return Err(SignError::InvalidZip("nested ZIP size mismatch"));
+            }
+            let mut zip = Self::parse_reader(&mut temporary, None)?;
+            zip.source = Some(ArchiveSource::Nested(temporary.into_temp_path()));
+            Ok(zip)
+        };
+        parse().map_err(|error| SignError::InvalidHnp {
+            name: name.to_owned(),
+            message: error.to_string(),
+        })
     }
 
     fn push_prefix_piece(
@@ -1174,127 +1026,6 @@ impl HapZip {
         }
     }
 
-    fn read_to_pieces<R: Read>(
-        reader: &mut R,
-        push: &mut dyn FnMut(&[u8]),
-    ) -> Result<usize, SignError> {
-        let mut observed = 0usize;
-        let mut buffer = vec![0u8; STREAM_BUFFER_SIZE];
-        loop {
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            push(&buffer[..read]);
-            observed += read;
-        }
-        Ok(observed)
-    }
-
-    fn read_entry_compressed_data(&self, entry: &ZipEntry) -> Result<Vec<u8>, SignError> {
-        let len = entry.compressed_data_len()?;
-        if len + entry.data_descriptor_len() > entry.data.len() {
-            return Err(SignError::InvalidZip(
-                "ZIP entry compressed data out of bounds",
-            ));
-        }
-        match &entry.data {
-            ZipEntryData::Memory(bytes) => Ok(bytes[..len].to_vec()),
-            ZipEntryData::FileRange { offset, .. } => {
-                let Some(source_path) = &self.source_path else {
-                    return Err(SignError::InvalidZip(
-                        "file-backed ZIP entry is missing a source path",
-                    ));
-                };
-                let mut file = fs_err::File::open(source_path)?;
-                file.seek(SeekFrom::Start(*offset))?;
-                let mut data = vec![0u8; len];
-                file.read_exact(&mut data)?;
-                Ok(data)
-            }
-        }
-    }
-
-    fn try_for_each_entry_section_piece(
-        &self,
-        push: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), SignError> {
-        for entry in &self.entries {
-            push(&entry.local_header_fixed);
-            push(&entry.filename);
-            push(&entry.extra);
-            self.push_entry_data(entry, push)?;
-        }
-        Ok(())
-    }
-
-    fn push_entry_data(
-        &self,
-        entry: &ZipEntry,
-        push: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), SignError> {
-        match &entry.data {
-            ZipEntryData::Memory(bytes) => {
-                push(bytes);
-                Ok(())
-            }
-            ZipEntryData::FileRange { offset, len } => {
-                let Some(source_path) = &self.source_path else {
-                    return Err(SignError::InvalidZip(
-                        "file-backed ZIP entry is missing a source path",
-                    ));
-                };
-                let mut file = fs_err::File::open(source_path)?;
-                file.seek(SeekFrom::Start(*offset))?;
-                Self::read_range_pieces(&mut file, *len, push)
-            }
-        }
-    }
-
-    fn read_range_pieces(
-        file: &mut fs_err::File,
-        mut remaining: usize,
-        push: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), SignError> {
-        let mut buffer = vec![0u8; STREAM_BUFFER_SIZE];
-        while remaining > 0 {
-            let to_read = remaining.min(buffer.len());
-            file.read_exact(&mut buffer[..to_read])?;
-            push(&buffer[..to_read]);
-            remaining -= to_read;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn write_entry_data<W>(&self, writer: &mut W, entry: &ZipEntry) -> Result<(), SignError>
-    where
-        W: Write,
-    {
-        match &entry.data {
-            ZipEntryData::Memory(bytes) => {
-                writer.write_all(bytes)?;
-                Ok(())
-            }
-            ZipEntryData::FileRange { offset, len } => {
-                let Some(source_path) = &self.source_path else {
-                    return Err(SignError::InvalidZip(
-                        "file-backed ZIP entry is missing a source path",
-                    ));
-                };
-                let mut file = fs_err::File::open(source_path)?;
-                file.seek(SeekFrom::Start(*offset))?;
-                let mut remaining = *len as u64;
-                let copied = std::io::copy(&mut file.take(remaining), writer)?;
-                remaining = remaining.saturating_sub(copied);
-                if remaining != 0 {
-                    return Err(SignError::InvalidZip("file data ended before range length"));
-                }
-                Ok(())
-            }
-        }
-    }
-
     fn write_entry_data_and_push<W>(
         &self,
         writer: &mut W,
@@ -1331,104 +1062,6 @@ impl HapZip {
             }
         }
     }
-
-    fn build_cd(&self, entry_offsets: &[usize]) -> Vec<u8> {
-        let mut cd_bytes = Vec::new();
-        for (entry, local_offset) in self.entries.iter().zip(entry_offsets.iter().copied()) {
-            let local_offset = local_offset as u32;
-            let mut cd = entry.cd_entry.clone();
-            // Update local header offset (bytes 42..46 of CD entry)
-            if cd.len() >= 46 {
-                let offset_bytes = local_offset.to_le_bytes();
-                cd[42] = offset_bytes[0];
-                cd[43] = offset_bytes[1];
-                cd[44] = offset_bytes[2];
-                cd[45] = offset_bytes[3];
-            }
-            cd_bytes.extend_from_slice(&cd);
-        }
-        cd_bytes
-    }
-
-    /// Build the EOCD record with the given CD offset.
-    fn build_eocd(&self, cd_offset: u32, cd_bytes: &[u8]) -> Vec<u8> {
-        let cd_size = cd_bytes.len() as u32;
-        let total_entries = self.entries.len() as u16;
-
-        let mut eocd = Vec::with_capacity(22 + self.eocd.comment.len());
-        // Signature
-        eocd.extend_from_slice(&EOCD_SIG.to_le_bytes());
-        // Disk number
-        eocd.extend_from_slice(&0u16.to_le_bytes());
-        // Disk with start of CD
-        eocd.extend_from_slice(&0u16.to_le_bytes());
-        // Entries on this disk
-        eocd.extend_from_slice(&total_entries.to_le_bytes());
-        // Total entries
-        eocd.extend_from_slice(&total_entries.to_le_bytes());
-        // CD size
-        eocd.extend_from_slice(&cd_size.to_le_bytes());
-        // CD offset
-        eocd.extend_from_slice(&cd_offset.to_le_bytes());
-        // Comment length
-        eocd.extend_from_slice(&(self.eocd.comment.len() as u16).to_le_bytes());
-        // Comment
-        eocd.extend_from_slice(&self.eocd.comment);
-        eocd
-    }
-
-    fn build_eocd_for_signing(&self, signing_block_offset: usize, cd_bytes: &[u8]) -> Vec<u8> {
-        // developtools_hapsigner signs the aligned unsigned ZIP before
-        // inserting the HAP signing block. At verify time it rewrites the EOCD
-        // CD offset back to the signing block offset before recomputing the
-        // digest, so the signed digest must use this pre-insertion offset.
-        self.build_eocd(signing_block_offset as u32, cd_bytes)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// EOCD finding
-// ---------------------------------------------------------------------------
-
-/// Locate and parse the End of Central Directory record.
-fn find_eocd(bytes: &[u8]) -> Result<EocdRecord, SignError> {
-    // EOCD is at minimum 22 bytes, and comment can be up to 65535 bytes.
-    // Scan backwards for the EOCD signature.
-    if bytes.len() < 22 {
-        return Err(SignError::InvalidZip("file too small to be a ZIP"));
-    }
-
-    let search_start = bytes.len().saturating_sub(22 + 65535);
-    for i in (search_start..bytes.len() - 21).rev() {
-        if bytes[i] == 0x50 && bytes[i + 1] == 0x4b && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06
-        {
-            // Found potential EOCD.
-            let comment_len = u16::from_le_bytes([bytes[i + 20], bytes[i + 21]]) as usize;
-            if i + 22 + comment_len == bytes.len() {
-                let total_entries = u16::from_le_bytes([bytes[i + 8], bytes[i + 9]]);
-                let cd_size = u32::from_le_bytes([
-                    bytes[i + 12],
-                    bytes[i + 13],
-                    bytes[i + 14],
-                    bytes[i + 15],
-                ]);
-                let cd_offset = u32::from_le_bytes([
-                    bytes[i + 16],
-                    bytes[i + 17],
-                    bytes[i + 18],
-                    bytes[i + 19],
-                ]);
-                let comment = bytes[i + 22..i + 22 + comment_len].to_vec();
-                return Ok(EocdRecord {
-                    total_entries,
-                    cd_size,
-                    cd_offset,
-                    comment,
-                });
-            }
-        }
-    }
-    Err(SignError::InvalidZip("EOCD record not found"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,7 +1156,7 @@ mod tests {
             let local_offset = zip.len() as u32;
             let fn_len = filename.len() as u16;
             let data_len = data.len() as u32;
-            let crc32 = 0x1234_5678u32;
+            let crc32 = crc32fast::hash(data);
 
             zip.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
             zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
@@ -1583,8 +1216,8 @@ mod tests {
     }
 
     fn descriptor_signature_after_entry_data(bytes: &[u8], filename: &[u8]) -> u32 {
-        let eocd = find_eocd(bytes).expect("EOCD");
-        let mut pos = eocd.cd_offset as usize;
+        let eocd = EocdRecord::read(&mut std::io::Cursor::new(bytes)).expect("EOCD");
+        let mut pos = eocd.cd_offset;
         for _ in 0..eocd.total_entries {
             assert_eq!(
                 HapZip::read_u32(bytes, pos).expect("CD sig"),
@@ -1687,6 +1320,79 @@ mod tests {
         let bytes = make_zip_bytes(b"empty.txt", b"");
         let hap = HapZip::parse(&bytes).expect("zero-length file must parse successfully");
         assert_eq!(hap.entries[0].data.len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn zip64_directory_offsets_are_promoted_and_relocated_without_truncation() {
+        let mut entry = HapZip::parse(&make_zip_bytes(b"entry", b"foo"))
+            .unwrap()
+            .entries
+            .remove(0);
+        let large = (1usize << 32) + 73;
+        entry.relocate(large).unwrap();
+        assert_eq!(
+            DirectoryFields::parse(&entry.cd_entry).unwrap().offset,
+            large
+        );
+        entry.relocate(37).unwrap();
+        assert_eq!(DirectoryFields::parse(&entry.cd_entry).unwrap().offset, 37);
+
+        // Only uncompressed size is saturated. A new 64-bit offset belongs
+        // directly after it, before the following extra field and comment.
+        let mut entry = HapZip::parse(&make_zip_bytes(b"entry", b"foo"))
+            .unwrap()
+            .entries
+            .remove(0);
+        entry.cd_entry[24..28].fill(0xff);
+        entry.cd_entry[30..32].copy_from_slice(&16u16.to_le_bytes());
+        entry.cd_entry[32..34].copy_from_slice(&3u16.to_le_bytes());
+        entry.cd_entry.extend_from_slice(&[1, 0, 8, 0]);
+        entry
+            .cd_entry
+            .extend_from_slice(&(large as u64).to_le_bytes());
+        entry.cd_entry.extend_from_slice(b"\x55\x54\0\0end");
+        entry.relocate(large + 1).unwrap();
+        let fields = DirectoryFields::parse(&entry.cd_entry).unwrap();
+        assert_eq!(fields.uncompressed, large);
+        assert_eq!(fields.compressed, 3);
+        assert_eq!(fields.offset, large + 1);
+        assert!(entry.cd_entry.ends_with(b"\x55\x54\0\0end"));
+        entry.cd_entry[53..55].copy_from_slice(&8u16.to_le_bytes());
+        assert!(DirectoryFields::parse(&entry.cd_entry).is_err());
+    }
+
+    #[test]
+    fn zip64_data_descriptor_uses_both_64_bit_sizes() {
+        for signature in [true, false] {
+            let mut input = make_zip_bytes_with_data_descriptors(&[(b"foo", b"abc")]);
+            let descriptor = 30 + 3 + 3;
+            let mut tail = input.split_off(descriptor + 16);
+            input.truncate(descriptor);
+            input[4..6].copy_from_slice(&45u16.to_le_bytes());
+            input[18..26].fill(0xff);
+            input[28..30].copy_from_slice(&20u16.to_le_bytes());
+            let mut extra = vec![1, 0, 16, 0];
+            extra.extend_from_slice(&3u64.to_le_bytes());
+            extra.extend_from_slice(&3u64.to_le_bytes());
+            input.splice(33..33, extra);
+            if signature {
+                input.extend_from_slice(&DATA_DESCRIPTOR_SIG.to_le_bytes());
+            }
+            input.extend_from_slice(&crc32fast::hash(b"abc").to_le_bytes());
+            input.extend_from_slice(&3u64.to_le_bytes());
+            input.extend_from_slice(&3u64.to_le_bytes());
+            let offset = tail.len() - 6;
+            tail[offset..offset + 4].copy_from_slice(&(input.len() as u32).to_le_bytes());
+            input.extend_from_slice(&tail);
+            let mut zip = HapZip::parse(&input).unwrap();
+            assert_eq!(zip.entries[0].data.len(), if signature { 27 } else { 23 });
+            zip.prepare_for_signing().unwrap();
+            let output = zip.with_signing_block(&[0; 32]).unwrap();
+            let parsed = HapZip::parse(&output).unwrap();
+            assert_eq!(parsed.read_uncompressed_entry("foo").unwrap(), b"abc");
+            assert_eq!(parsed.entries[0].data.len(), zip.entries[0].data.len());
+        }
     }
 
     #[test]

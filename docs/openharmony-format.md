@@ -78,6 +78,35 @@ signing-block order. Property, profile, and Proof-of-Rotation files are loaded
 verbatim. `profileSigned=0` stores raw JSON; the official tool has no operation
 that synthesizes a Proof-of-Rotation block.
 
+## ZIP64
+
+The file APIs use the same three digest sections for ZIP32 and single-disk
+ZIP64. The last section includes the ZIP64 end record and its locator before
+the classic EOCD and comment. The signed offsets describe the archive before
+insertion of the signing block. On disk, both the ZIP64 directory offset and
+the locator's record offset advance by the block length. Verification restores
+both pointers and any non-sentinel classic offset before hashing.
+
+The reader handles the fixed 56-byte ZIP64 end record, the 20-byte locator,
+conditional size and offset fields in extra field `0x0001`, and data
+descriptors with or without a signature. It checks record ranges and rejects
+multi-disk, inconsistent or extended end records. Reordering entries updates
+the corresponding local-header offsets, including offsets that grow past
+the ZIP32 limit. See [PKWARE APPNOTE sections 4.3 and 4.5](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT).
+
+The [reference device verifier's GetCentralDirectoryOffset](https://github.com/openharmony/security_appverify/blob/78d4b2c274ac33f211217d1cd4980d2faf469c64/interfaces/innerkits/appverify/src/util/hap_signing_block_utils.cpp#L182-L207)
+uses 32-bit offsets and requires the central directory to end at the classic
+EOCD. ZIP64 support is a local extension. If the absolute code-sign property
+offset exceeds 32 bits, this crate writes `0xffffffff` in that field and uses
+the position immediately after the property header. The Merkle tree location
+retains its full 64-bit value. Use ZIP32 for devices running the cited verifier.
+
+`HapSigner::sign_file` and `ApplicationVerifier::verify_file` hash archive
+payloads in bounded buffers. Sorting requires per-entry metadata. The
+application code-sign property includes the Merkle tree for the executable
+prefix, while native libraries need only one pending page per tree level.
+File-backed HNP processing uses a temporary seekable file per nested archive.
+
 ## Signing block
 
 The signing block contains 12-byte little-endian type/length/offset entries,

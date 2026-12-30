@@ -22,7 +22,8 @@ Hvigor passes to `hap-sign-tool.jar`:
 ```rust,no_run
 use std::{fs, path::Path};
 use hapsigner::{
-    HapSigner, Pkcs12Material, SignOptions, SigningAlgorithm, SigningMaterial,
+    ApplicationVerifier, HapSigner, InputFormat, Pkcs12Material, SignOptions,
+    SigningAlgorithm, SigningMaterial,
 };
 
 fn sign() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,6 +44,7 @@ fn sign() -> Result<(), Box<dyn std::error::Error>> {
         Path::new("entry-default-unsigned.hap"),
         Path::new("entry-default-signed.hap"),
     )?;
+    ApplicationVerifier::verify_file(Path::new("entry-default-signed.hap"), InputFormat::Zip)?;
     Ok(())
 }
 ```
@@ -312,8 +314,14 @@ compatible with `install.sh`.
 
 ## Compatibility boundary
 
-- ZIP application input uses ZIP32; ZIP64 is rejected. Standalone ELF and BIN
-  input use their official binary signing layouts.
+- ZIP application input supports single-disk ZIP32 and ZIP64. Use a 64-bit
+  build for files over 4 GiB. `sign-app`, `verify-app` and `inspect` stream or
+  seek through files. Signing retains metadata for sorting and any embedded
+  code-sign tree. Nested HNP archives use temporary disk space.
+- **ZIP64 device compatibility is limited.** The [reference device verifier](docs/openharmony-format.md#zip64)
+  reads ZIP32 offsets only. A successful local ZIP64 verification does not
+  establish that the target device will install it.
+- Standalone ELF and BIN input use their official binary signing layouts.
 - Existing HAP signing blocks are replaced.
 - ELF segment discovery decodes one native library at a time; it never retains
   the complete archive, while ABC/page-info and fs-verity hashing are streamed.

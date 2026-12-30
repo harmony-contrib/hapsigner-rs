@@ -63,20 +63,25 @@ impl DigestState {
 impl HapDigestComputer {
     #[cfg(test)]
     pub fn new(section_lengths: &[usize]) -> Self {
-        Self::with_algorithm(section_lengths, ContentDigestAlgorithm::Sha256)
+        Self::with_algorithm(section_lengths, ContentDigestAlgorithm::Sha256).unwrap()
     }
 
-    pub fn with_algorithm(section_lengths: &[usize], algorithm: ContentDigestAlgorithm) -> Self {
+    pub fn with_algorithm(
+        section_lengths: &[usize],
+        algorithm: ContentDigestAlgorithm,
+    ) -> Result<Self, crate::SignError> {
         let total_chunks = section_lengths
             .iter()
-            .map(|section_len| section_len.div_ceil(CHUNK_SIZE) as u32)
-            .sum::<u32>();
+            .try_fold(0u32, |total, len| {
+                total.checked_add(u32::try_from(len.div_ceil(CHUNK_SIZE)).ok()?)
+            })
+            .ok_or_else(|| crate::SignError::DigestError("HAP chunk count exceeds u32".into()))?;
 
         let mut hasher = DigestState::new(algorithm);
         hasher.update(&[CONTENT_TYPE_BYTE]);
         hasher.update(&total_chunks.to_le_bytes());
 
-        Self { hasher, algorithm }
+        Ok(Self { hasher, algorithm })
     }
 
     pub fn update_section(&mut self, section: &[u8]) {

@@ -4,6 +4,7 @@ use crate::{pkcs7, signing_block, zip::HapZip, SignError, SigningBlockInfo};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::{Read, Seek};
 
 const PAGE_SIZE: usize = 4096;
 const DIGEST_SIZE: usize = 32;
@@ -146,7 +147,11 @@ impl<'a> CodeSignPropertyBuilder<'a> {
         let mut value = Vec::with_capacity(12 + code_sign_block.len());
         value.extend_from_slice(&signing_block::BLOCK_ID_CODE_SIGN.to_le_bytes());
         value.extend_from_slice(&(code_sign_block.len() as u32).to_le_bytes());
-        value.extend_from_slice(&(code_sign_offset as u32).to_le_bytes());
+        // The property header has only 32 bits. In ZIP64, use the sentinel
+        // when the block is beyond 4 GiB. Its exact location is the byte
+        // immediately following this header. The tree offset remains u64.
+        let offset = u32::try_from(code_sign_offset).unwrap_or(u32::MAX);
+        value.extend_from_slice(&offset.to_le_bytes());
         value.extend_from_slice(&code_sign_block);
         Ok(value)
     }
@@ -355,23 +360,21 @@ impl<'a> CodeSignBlockBuilder<'a> {
             } else {
                 self.owner_id.as_deref()
             };
-            let bytes = self.hap_zip.read_uncompressed_entry(&entry.name)?;
-            let hnp = HapZip::parse_owned(bytes).map_err(|error| SignError::InvalidHnp {
-                name: entry.name.clone(),
-                message: error.to_string(),
-            })?;
+            let hnp = self.hap_zip.open_hnp(&entry.name)?;
             let prepared = hnp
                 .entries
                 .par_iter()
                 .map(|inner_entry| {
-                    let data = hnp.read_uncompressed_entry(&inner_entry.name)?;
-                    if !data.starts_with(b"\x7fELF") {
+                    if !hnp.is_elf(inner_entry)? {
                         return Ok(None);
                     }
-                    let fsverity = FsVerityGenerator::generate(&data, 0)?;
+                    let data_size = inner_entry.uncompressed_size()?;
+                    let fsverity = FsVerityGenerator::generate_pieces(data_size, 0, |push| {
+                        hnp.try_for_each_uncompressed_entry_piece(&inner_entry.name, push)
+                    })?;
                     Ok::<_, SignError>(Some((
                         format!("{}!/{}", entry.name, inner_entry.name),
-                        data.len(),
+                        data_size,
                         fsverity.digest,
                     )))
                 })
@@ -436,7 +439,6 @@ struct FsVerityOutput {
 }
 
 pub(crate) struct CodeSignVerifier<'a> {
-    input: &'a [u8],
     profile: Option<&'a ProfileContent>,
 }
 
@@ -453,33 +455,44 @@ struct ParsedMerkleTree {
 }
 
 impl<'a> CodeSignVerifier<'a> {
-    pub(crate) fn new(input: &'a [u8], profile: Option<&'a ProfileContent>) -> Self {
-        Self { input, profile }
+    pub(crate) fn new(profile: Option<&'a ProfileContent>) -> Self {
+        Self { profile }
     }
 
     pub(crate) fn verify_hap_properties(
         &self,
+        input: &mut (impl Read + Seek),
         signing_block: &SigningBlockInfo,
+        properties: &[Vec<u8>],
+        parse_zip: impl Fn() -> Result<HapZip, SignError>,
     ) -> Result<(), SignError> {
-        for entry in signing_block
+        for (entry, property) in signing_block
             .blocks
             .iter()
             .filter(|entry| entry.block_type == signing_block::BLOCK_ID_PROPERTY)
+            .zip(properties)
         {
-            let property = self.slice(entry.offset, entry.length, "HAP property block")?;
             if property.len() < 12
                 || Self::read_u32(property, 0)? != signing_block::BLOCK_ID_CODE_SIGN
             {
                 continue;
             }
             let length = Self::read_u32(property, 4)? as usize;
-            let offset = Self::read_u32(property, 8)? as usize;
-            if offset != entry.offset + 12 || length.checked_add(12) != Some(property.len()) {
+            let offset = entry.offset + 12;
+            if Self::read_u32(property, 8)? != u32::try_from(offset).unwrap_or(u32::MAX)
+                || length.checked_add(12) != Some(property.len())
+            {
                 return Err(SignError::VerificationFailed(
                     "HAP code-sign property offset or length is invalid".to_owned(),
                 ));
             }
-            self.verify_hap_block(&property[12..], offset)?;
+            self.verify_hap_block(
+                input,
+                &property[12..],
+                offset,
+                signing_block.start,
+                &parse_zip,
+            )?;
         }
         Ok(())
     }
@@ -556,7 +569,14 @@ impl<'a> CodeSignVerifier<'a> {
         Ok(())
     }
 
-    fn verify_hap_block(&self, block: &[u8], block_offset: usize) -> Result<(), SignError> {
+    fn verify_hap_block(
+        &self,
+        input: &mut (impl Read + Seek),
+        block: &[u8],
+        block_offset: usize,
+        entries_len: usize,
+        parse_zip: impl Fn() -> Result<HapZip, SignError>,
+    ) -> Result<(), SignError> {
         if block.len() < CODE_SIGN_BLOCK_HEADER_SIZE
             || Self::read_u64(block, 0)? != CODE_SIGN_BLOCK_MAGIC
             || Self::read_u32(block, 8)? != CODE_SIGN_BLOCK_VERSION
@@ -617,10 +637,16 @@ impl<'a> CodeSignVerifier<'a> {
         let merkle_tree = hap_sign_info.merkle_tree.as_ref().ok_or_else(|| {
             SignError::VerificationFailed("HAP sign info has no Merkle-tree extension".to_owned())
         })?;
-        let data = self.input.get(..hap_sign_info.data_size).ok_or_else(|| {
-            SignError::VerificationFailed("HAP code-sign data size exceeds input".to_owned())
-        })?;
-        let fsverity = FsVerityGenerator::generate(data, merkle_tree.offset as u64)?;
+        if hap_sign_info.data_size > entries_len {
+            return Err(SignError::VerificationFailed(
+                "HAP code-sign data size exceeds entries".to_owned(),
+            ));
+        }
+        let fsverity = FsVerityGenerator::generate_pieces(
+            hap_sign_info.data_size,
+            merkle_tree.offset as u64,
+            |push| crate::zip::feed_range(input, 0, hap_sign_info.data_size, push),
+        )?;
         let relative_tree_offset =
             merkle_tree
                 .offset
@@ -653,12 +679,16 @@ impl<'a> CodeSignVerifier<'a> {
             pkcs7::verify_detached_cms_signed_data(hap_sign_info.signature, &fsverity.digest)?;
         self.verify_owner_id(&verified, false)?;
         if let Some(native_segment) = native_segment {
-            self.verify_native_segment(native_segment)?;
+            self.verify_native_segment(native_segment, parse_zip)?;
         }
         Ok(())
     }
 
-    fn verify_native_segment(&self, segment: &[u8]) -> Result<(), SignError> {
+    fn verify_native_segment(
+        &self,
+        segment: &[u8],
+        parse_zip: impl Fn() -> Result<HapZip, SignError>,
+    ) -> Result<(), SignError> {
         if Self::read_u32(segment, 0)? != NATIVE_LIB_INFO_MAGIC
             || Self::read_u32(segment, 4)? as usize != segment.len()
         {
@@ -679,7 +709,11 @@ impl<'a> CodeSignVerifier<'a> {
                 "native sign-info table is truncated".to_owned(),
             ));
         }
-        let hap = HapZip::parse(self.input)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let hap = parse_zip()?;
+        let mut nested: Option<(&str, HapZip)> = None;
         for index in 0..count {
             let record = 12 + index * 16;
             let name_offset = Self::read_u32(segment, record)? as usize;
@@ -704,30 +738,27 @@ impl<'a> CodeSignVerifier<'a> {
                 "native sign-info",
             )?;
             let sign_info = self.parse_sign_info(sign_info_bytes, 0)?;
-            let data = self.native_entry_data(&hap, name)?;
-            if data.len() != sign_info.data_size {
+            let (archive, entry_name) = if let Some((outer, inner)) = name.split_once("!/") {
+                if nested.as_ref().is_none_or(|(name, _)| *name != outer) {
+                    nested = Some((outer, hap.open_hnp(outer)?));
+                }
+                (&nested.as_ref().unwrap().1, inner)
+            } else {
+                (&hap, name)
+            };
+            if archive.uncompressed_entry_size(entry_name)? != sign_info.data_size {
                 return Err(SignError::VerificationFailed(format!(
                     "native code-sign data size differs for '{name}'"
                 )));
             }
-            let fsverity = FsVerityGenerator::generate(&data, 0)?;
+            let fsverity = FsVerityGenerator::generate_pieces(sign_info.data_size, 0, |push| {
+                archive.try_for_each_uncompressed_entry_piece(entry_name, push)
+            })?;
             let verified =
                 pkcs7::verify_detached_cms_signed_data(sign_info.signature, &fsverity.digest)?;
             self.verify_owner_id(&verified, self.is_public_hnp(&hap, name)?)?;
         }
         Ok(())
-    }
-
-    fn native_entry_data(&self, hap: &HapZip, name: &str) -> Result<Vec<u8>, SignError> {
-        let Some((outer, inner)) = name.split_once("!/") else {
-            return hap.read_uncompressed_entry(name);
-        };
-        let hnp_bytes = hap.read_uncompressed_entry(outer)?;
-        let hnp = HapZip::parse_owned(hnp_bytes).map_err(|error| SignError::InvalidHnp {
-            name: outer.to_owned(),
-            message: error.to_string(),
-        })?;
-        hnp.read_uncompressed_entry(inner)
     }
 
     fn is_public_hnp(&self, hap: &HapZip, name: &str) -> Result<bool, SignError> {
@@ -861,10 +892,6 @@ impl<'a> CodeSignVerifier<'a> {
             .ok_or_else(|| SignError::VerificationFailed(format!("{label} is truncated")))
     }
 
-    fn slice(&self, offset: usize, length: usize, label: &str) -> Result<&'a [u8], SignError> {
-        self.segment_slice(self.input, offset, length, label)
-    }
-
     fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, SignError> {
         bytes
             .get(offset..offset + 4)
@@ -932,99 +959,104 @@ struct MerkleTree {
     root_hash: [u8; DIGEST_SIZE],
 }
 
+/// One partially filled page per level. Native signatures only need the
+/// root hash. A HAP additionally embeds the completed pages, root level first.
+struct MerkleLevel {
+    page: [u8; PAGE_SIZE],
+    used: usize,
+    output_offset: usize,
+}
+
+impl MerkleLevel {
+    fn finish_page(&mut self, tree: &mut [u8]) -> [u8; DIGEST_SIZE] {
+        if !tree.is_empty() {
+            let end = self.output_offset + PAGE_SIZE;
+            tree[self.output_offset..end].copy_from_slice(&self.page);
+            self.output_offset = end;
+        }
+        let hash = Sha256::digest(self.page).into();
+        self.page.fill(0);
+        self.used = 0;
+        hash
+    }
+}
+
 impl MerkleTree {
+    fn push_hash(&mut self, levels: &mut [MerkleLevel], mut hash: [u8; DIGEST_SIZE]) {
+        for level in levels {
+            let end = level.used + DIGEST_SIZE;
+            level.page[level.used..end].copy_from_slice(&hash);
+            level.used = end;
+            if end < PAGE_SIZE {
+                return;
+            }
+            hash = level.finish_page(&mut self.tree);
+        }
+        self.root_hash = hash;
+    }
+
     fn from_pieces<F>(data_size: usize, retain_tree: bool, feed: F) -> Result<Self, SignError>
     where
         F: FnOnce(&mut dyn FnMut(&[u8])) -> Result<(), SignError>,
     {
-        let leaf_count = data_size.div_ceil(PAGE_SIZE);
-        let leaf_len = (leaf_count * DIGEST_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let mut leaf = Vec::with_capacity(leaf_len);
-        let mut page = [0u8; PAGE_SIZE];
-        let mut page_len = 0usize;
-        let mut observed = 0usize;
-        {
-            let mut push = |mut piece: &[u8]| {
-                observed += piece.len();
-                while !piece.is_empty() {
-                    let take = (PAGE_SIZE - page_len).min(piece.len());
-                    page[page_len..page_len + take].copy_from_slice(&piece[..take]);
-                    page_len += take;
-                    piece = &piece[take..];
-                    if page_len == PAGE_SIZE {
-                        leaf.extend_from_slice(&Sha256::digest(page));
-                        page.fill(0);
-                        page_len = 0;
-                    }
-                }
-            };
-            feed(&mut push)?;
+        let mut pages = data_size.div_ceil(PAGE_SIZE);
+        let mut levels = Vec::new();
+        let mut total = 0;
+        while pages > 1 {
+            pages = pages.div_ceil(PAGE_SIZE / DIGEST_SIZE);
+            total += pages * PAGE_SIZE;
+            levels.push(MerkleLevel {
+                page: [0; PAGE_SIZE],
+                used: 0,
+                output_offset: total,
+            });
         }
+        for level in &mut levels {
+            level.output_offset = total - level.output_offset;
+        }
+        let mut result = Self {
+            tree: if retain_tree {
+                vec![0; total]
+            } else {
+                Vec::new()
+            },
+            root_hash: [0; DIGEST_SIZE],
+        };
+        let mut page = [0; PAGE_SIZE];
+        let mut page_len = 0;
+        let mut observed = 0usize;
+        feed(&mut |mut piece| {
+            observed = observed.saturating_add(piece.len());
+            if observed > data_size {
+                return;
+            }
+            while !piece.is_empty() {
+                let take = (PAGE_SIZE - page_len).min(piece.len());
+                page[page_len..page_len + take].copy_from_slice(&piece[..take]);
+                page_len += take;
+                piece = &piece[take..];
+                if page_len == PAGE_SIZE {
+                    result.push_hash(&mut levels, Sha256::digest(page).into());
+                    page.fill(0);
+                    page_len = 0;
+                }
+            }
+        })?;
         if observed != data_size {
             return Err(SignError::DigestError(format!(
                 "fs-verity input length mismatch: expected {data_size}, observed {observed}"
             )));
         }
         if page_len != 0 {
-            leaf.extend_from_slice(&Sha256::digest(page));
+            result.push_hash(&mut levels, Sha256::digest(page).into());
         }
-        leaf.resize(leaf_len, 0);
-
-        if data_size == 0 {
-            return Ok(Self {
-                tree: Vec::new(),
-                root_hash: [0; DIGEST_SIZE],
-            });
-        }
-        if data_size <= PAGE_SIZE {
-            let mut root_hash = [0u8; DIGEST_SIZE];
-            root_hash.copy_from_slice(&leaf[..DIGEST_SIZE]);
-            return Ok(Self {
-                tree: Vec::new(),
-                root_hash,
-            });
-        }
-
-        if !retain_tree {
-            let mut level = leaf;
-            while level.len() > PAGE_SIZE {
-                level = Self::hash_level(&level);
+        for index in 0..levels.len() {
+            if levels[index].used != 0 {
+                let hash = levels[index].finish_page(&mut result.tree);
+                result.push_hash(&mut levels[index + 1..], hash);
             }
-            let root_hash: [u8; DIGEST_SIZE] = Sha256::digest(&level[..PAGE_SIZE]).into();
-            return Ok(Self {
-                tree: Vec::new(),
-                root_hash,
-            });
         }
-
-        let mut levels = vec![leaf];
-        while let Some(level) = levels.last() {
-            if level.len() <= PAGE_SIZE {
-                break;
-            }
-            let parent = Self::hash_level(level);
-            levels.push(parent);
-        }
-        levels.reverse();
-        let tree = levels.concat();
-        let root_hash: [u8; DIGEST_SIZE] = Sha256::digest(&tree[..PAGE_SIZE]).into();
-        Ok(Self { tree, root_hash })
-    }
-
-    fn hash_level(data: &[u8]) -> Vec<u8> {
-        let chunk_count = data.len().div_ceil(PAGE_SIZE);
-        let digest_bytes_len = chunk_count * DIGEST_SIZE;
-        let padded_len = digest_bytes_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let mut output = Vec::with_capacity(padded_len);
-        for chunk_index in 0..chunk_count {
-            let start = chunk_index * PAGE_SIZE;
-            let end = (start + PAGE_SIZE).min(data.len());
-            let mut page = [0u8; PAGE_SIZE];
-            page[..end - start].copy_from_slice(&data[start..end]);
-            output.extend_from_slice(&Sha256::digest(page));
-        }
-        output.resize(padded_len, 0);
-        output
+        Ok(result)
     }
 }
 
@@ -1265,6 +1297,51 @@ impl SegmentHeader {
 #[cfg(test)]
 mod tests {
     use super::FsVerityGenerator;
+
+    #[test]
+    fn streamed_native_hash_matches_padded_verity_levels() {
+        use super::PAGE_SIZE;
+        use sha2::{Digest, Sha256};
+
+        for len in [
+            0,
+            1,
+            PAGE_SIZE,
+            PAGE_SIZE + 1,
+            PAGE_SIZE * 128,
+            PAGE_SIZE * 128 + 1,
+            PAGE_SIZE * 257,
+        ] {
+            let data = (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            let mut level = data.clone();
+            let mut tree = Vec::new();
+            while level.len() > PAGE_SIZE {
+                level.resize(level.len().next_multiple_of(PAGE_SIZE), 0);
+                let mut parent = level
+                    .chunks_exact(PAGE_SIZE)
+                    .flat_map(Sha256::digest)
+                    .collect::<Vec<_>>();
+                parent.resize(parent.len().next_multiple_of(PAGE_SIZE), 0);
+                tree.splice(0..0, parent.iter().copied());
+                level = parent;
+            }
+            level.resize(PAGE_SIZE, 0);
+            let root: [u8; 32] = if len == 0 {
+                [0; 32]
+            } else {
+                Sha256::digest(&level).into()
+            };
+            for offset in [0, 8192] {
+                let result = FsVerityGenerator::generate(&data, offset).unwrap();
+                assert_eq!(result.root_hash, root);
+                if offset == 0 {
+                    assert!(result.tree.is_empty());
+                } else {
+                    assert_eq!(result.tree, tree);
+                }
+            }
+        }
+    }
 
     #[test]
     fn fragmented_fsverity_input_matches_contiguous_input() {

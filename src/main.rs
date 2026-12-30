@@ -540,9 +540,7 @@ fn main() -> Result<()> {
             out_proof,
             in_form,
         } => {
-            let bytes =
-                fs::read(&input).with_context(|| format!("failed to read {}", input.display()))?;
-            let verified = ApplicationVerifier::new(&bytes).verify(in_form.into())?;
+            let verified = ApplicationVerifier::verify_file(&input, in_form.into())?;
             VerificationOutput::certificate_chain(&out_cert_chain, &verified.certificates)?;
             if let Some(profile) = verified.profile {
                 AtomicOutput::write(&out_profile, &profile)?;
@@ -624,10 +622,7 @@ fn main() -> Result<()> {
             cli_pki::run_generate_end_cert(&args, SigningCapability::Profile)?
         }
         Command::Inspect { input } => {
-            let data =
-                fs::read(&input).with_context(|| format!("failed to read {}", input.display()))?;
-            let inspector = SigningBlockInspector::new(&data);
-            let info = inspector.inspect()?;
+            let info = SigningBlockInspector::inspect_file(&input)?;
             println!(
                 "signing-block: version={}, size={}, sub-blocks={}",
                 info.version,
@@ -642,7 +637,9 @@ fn main() -> Result<()> {
             }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&inspector.embedded_profile()?)?
+                serde_json::to_string_pretty(&SigningBlockInspector::embedded_profile_file(
+                    &input
+                )?)?
             );
         }
     }
